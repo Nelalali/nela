@@ -34,6 +34,7 @@ function asText(value) {
 
 function configuredProviders() {
   return [
+    { name: "Groq", key: process.env.GROQ_API_KEY, model: process.env.GROQ_MODEL || "openai/gpt-oss-20b" },
     { name: "Gemini", key: process.env.GEMINI_API_KEY, model: process.env.GEMINI_MODEL || "gemini-3.8-flash" },
     { name: "OpenAI", key: process.env.OPENAI_API_KEY, model: process.env.OPENAI_MODEL || "gpt-5-mini" },
     { name: "Claude", key: process.env.ANTHROPIC_API_KEY, model: process.env.ANTHROPIC_MODEL || "claude-sonnet-4-5" },
@@ -52,6 +53,29 @@ async function generateWithFallback({ systemInstruction, contents, temperature =
       }));
 
       let answer = "";
+
+      if (provider.name === "Groq") {
+        const response = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${provider.key}`,
+          },
+          body: JSON.stringify({
+            model: provider.model,
+            messages: [
+              { role: "system", content: systemInstruction },
+              ...messages,
+            ],
+            max_completion_tokens: maxOutputTokens,
+            temperature,
+          }),
+          signal: AbortSignal.timeout(30000),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(`HTTP ${response.status}: ${payload?.error?.message || "Groq request failed"}`);
+        answer = payload?.choices?.[0]?.message?.content?.trim() || "";
+      }
 
       if (provider.name === "Gemini") {
         const url = new URL(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(provider.model)}:generateContent`);
