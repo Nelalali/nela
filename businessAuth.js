@@ -108,7 +108,7 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
   const authSecret = process.env.NELA_AUTH_SECRET;
   const requireOwner = async (req, res, next) => {
     if (!authSecret) return res.status(503).json({ error: "AUTH_NOT_CONFIGURED", message: "NELA_AUTH_SECRET is not configured." });
-    const token = req.get("authorization")?.replace(/^Bearer\\s+/i, "");
+    const token = req.get("authorization")?.replace(/^Bearer\s+/i, "");
     const claims = verifyToken(token, authSecret);
     if (!claims?.ownerId || !claims?.businessId) return res.status(401).json({ error: "UNAUTHORIZED" });
     try {
@@ -133,7 +133,7 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
     const password = typeof body.password === "string" ? body.password : "";
     const displayName = cleanString(body.businessName || body.displayName, 180);
     const category = cleanString(body.category, 100);
-    if (!ownerName || !displayName || !category || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email) || password.length < 10) {
+    if (!ownerName || !displayName || !category || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 10) {
       return res.status(400).json({ error: "INVALID_REGISTRATION", message: "Συμπλήρωσε τα υποχρεωτικά πεδία και βάλε κωδικό τουλάχιστον 10 χαρακτήρων." });
     }
     const client = await pool.connect();
