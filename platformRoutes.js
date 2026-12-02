@@ -94,7 +94,7 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     const name=cleanString(req.body?.fullName,180),email=cleanString(req.body?.email,254).toLowerCase(),phone=cleanString(req.body?.phone,40),password=String(req.body?.password||"");
     if(!name||!emailOK(email)||password.length<10)return res.status(400).json({error:"INVALID_REGISTRATION",message:"Συμπλήρωσε όνομα, έγκυρο email και κωδικό τουλάχιστον 10 χαρακτήρων."});
     try{
-      const r=await pool.query("INSERT INTO nela_customers(email,full_name,phone,password_hash,email_verified_at) VALUES($1,$2,$3,$4,NOW()) RETURNING id,email,full_name,phone",[email,name,phone||null,await await hashPassword(password)]);
+      const r=await pool.query("INSERT INTO nela_customers(email,full_name,phone,password_hash,email_verified_at) VALUES($1,$2,$3,$4,NOW()) RETURNING id,email,full_name,phone",[email,name,phone||null,await hashPassword(password)]);
       return res.status(201).json({customer:r.rows[0],verificationRequired:false,token:sign({customerId:r.rows[0].id},secret)});
     }catch(e){if(e.code==="23505")return res.status(409).json({error:"EMAIL_ALREADY_REGISTERED"});if(e.message?.startsWith("SMTP_")||e.message==="FRONTEND_URL_NOT_CONFIGURED")return res.status(503).json({error:"EMAIL_DELIVERY_NOT_CONFIGURED"});console.error("Customer registration:",e.message);return res.status(500).json({error:"CUSTOMER_REGISTRATION_FAILED"});}
   });
@@ -137,7 +137,7 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
       await client.query("BEGIN");const q=await client.query("SELECT * FROM nela_auth_tokens WHERE token_hash=$1 AND purpose='password_reset' AND consumed_at IS NULL AND expires_at>NOW() FOR UPDATE",[tokenHash(raw)]);
       if(!q.rowCount){await client.query("ROLLBACK");return res.status(400).json({error:"INVALID_OR_EXPIRED_TOKEN"});}
       const t=q.rows[0],table=t.subject_type==="owner"?"nela_business_owners":"nela_customers";
-      await client.query(`UPDATE ${table} SET password_hash=$2,updated_at=NOW() WHERE id=$1`,[t.subject_id,hashPassword(password)]);
+      await client.query(`UPDATE ${table} SET password_hash=$2,updated_at=NOW() WHERE id=$1`,[t.subject_id,await hashPassword(password)]);
       await client.query("UPDATE nela_auth_tokens SET consumed_at=NOW() WHERE subject_type=$1 AND subject_id=$2 AND purpose='password_reset' AND consumed_at IS NULL",[t.subject_type,t.subject_id]);
       await client.query("COMMIT");return res.json({success:true});
     }catch(e){await client.query("ROLLBACK").catch(()=>{});console.error("Reset password:",e.message);return res.status(500).json({error:"PASSWORD_RESET_FAILED"});}finally{client.release();}
