@@ -1,19 +1,22 @@
 import crypto from "node:crypto";
+import { promisify } from "node:util";
+
+const scryptAsync = promisify(crypto.scrypt);
 
 const TOKEN_TTL_SECONDS = 60 * 60 * 12;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_ATTEMPTS = 10;
 const loginAttempts = new Map();
 
-function passwordHash(password, salt = crypto.randomBytes(16).toString("hex")) {
-  const derived = crypto.scryptSync(password, salt, 64).toString("hex");
+async function passwordHash(password, salt = crypto.randomBytes(16).toString("hex")) {
+  const derived = (await scryptAsync(password, salt, 64)).toString("hex");
   return `scrypt:${salt}:${derived}`;
 }
 
-function verifyPassword(password, stored) {
+async function verifyPassword(password, stored) {
   const [algorithm, salt, expected] = String(stored || "").split(":");
   if (algorithm !== "scrypt" || !salt || !expected) return false;
-  const actual = Buffer.from(crypto.scryptSync(password, salt, 64).toString("hex"), "hex");
+  const actual = Buffer.from((await scryptAsync(password, salt, 64)).toString("hex"), "hex");
   const target = Buffer.from(expected, "hex");
   return actual.length === target.length && crypto.timingSafeEqual(actual, target);
 }
@@ -141,7 +144,7 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
       await client.query("BEGIN");
       const owner = await client.query(
         "INSERT INTO nela_business_owners (full_name,email,password_hash,email_verified_at) VALUES ($1,$2,$3,NOW()) RETURNING id,full_name,email",
-        [ownerName, email, passwordHash(password)]
+        [ownerName, email, await passwordHash(password)]
       );
       const services = Array.isArray(body.services) ? body.services : String(body.services || "").split(",").map((x) => x.trim()).filter(Boolean);
       const business = await client.query(
@@ -193,7 +196,7 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
          WHERE o.email=$1 ORDER BY b.created_at DESC LIMIT 1`, [email]
       );
       const row = result.rows[0];
-      if (!row || !verifyPassword(password,row.password_hash)) return res.status(401).json({ error: "INVALID_CREDENTIALS", message: "Λανθασμένο email ή κωδικός." });
+      if (!row || !(await verifyPassword(password,row.password_hash))) return res.status(401).json({ error: "INVALID_CREDENTIALS", message: "Λανθασμένο email ή κωδικός." });
       loginAttempts.delete(`${ip}:${email}`);
       return res.json({
         token: signToken({ ownerId:row.owner_id,businessId:row.business_id },authSecret),
