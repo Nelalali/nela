@@ -1,6 +1,7 @@
 import express from "express";
 import cors from "cors";
 import pg from "pg";
+import helmet from "helmet";
 import { initializeBusinessAuthSchema, mountBusinessAuthRoutes } from "./businessAuth.js";
 
 const app = express();
@@ -12,6 +13,7 @@ const allowedOrigins = (process.env.FRONTEND_URL || "https://nela-frontend1.onre
   .map((value) => value.trim())
   .filter(Boolean);
 
+app.use(helmet());
 app.use(cors({
   origin(origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
