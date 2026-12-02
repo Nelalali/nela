@@ -485,6 +485,194 @@ app.post("/api/admin/businesses/:id/approve", requireDatabase, async (req, res) 
 
 
 
+
+// -----------------------------------------------------------------------------
+// Booking API
+// -----------------------------------------------------------------------------
+function isValidDateTime(value) {
+  return typeof value === "string" &&
+    /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$/.test(value) &&
+    Number.isFinite(Date.parse(value));
+}
+
+function requireAdmin(req, res, next) {
+  const configuredKey = process.env.NELA_ADMIN_KEY;
+  const suppliedKey = req.get("authorization")?.replace(/^Bearer\\s+/i, "");
+  if (!configuredKey || !suppliedKey || suppliedKey !== configuredKey) {
+    return res.status(401).json({ error: "UNAUTHORIZED" });
+  }
+  next();
+}
+
+app.get("/api/businesses/:publicCode/availability", requireDatabase, async (req, res) => {
+  const code = cleanString(req.params.publicCode, 4);
+  const from = req.query.from;
+  const to = req.query.to;
+  if (!/^\\d{4}$/.test(code) || !isValidDateTime(from) || !isValidDateTime(to) || Date.parse(to) <= Date.parse(from)) {
+    return res.status(400).json({ error: "INVALID_AVAILABILITY_RANGE", message: "Δώσε έγκυρο χρονικό διάστημα με ζώνη ώρας." });
+  }
+  try {
+    const business = await pool.query(
+      "SELECT id FROM nela_businesses WHERE public_code = $1 AND status = 'active'",
+      [code]
+    );
+    if (!business.rowCount) return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
+    const result = await pool.query(
+      `SELECT starts_at, ends_at, employee_name
+       FROM nela_bookings
+       WHERE business_id = $1 AND status IN ('pending','confirmed')
+         AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
+       ORDER BY starts_at`,
+      [business.rows[0].id, from, to]
+    );
+    return res.json({ busy: result.rows });
+  } catch (error) {
+    console.error("NELA availability lookup failed:", error.message);
+    return res.status(500).json({ error: "AVAILABILITY_LOOKUP_FAILED" });
+  }
+});
+
+app.post("/api/bookings", requireDatabase, async (req, res) => {
+  const body = req.body || {};
+  const code = cleanString(body.businessCode, 4);
+  const customerName = cleanString(body.customerName, 180);
+  const customerEmail = cleanString(body.customerEmail, 254).toLowerCase();
+  const customerPhone = cleanString(body.customerPhone, 40);
+  const serviceName = cleanString(body.serviceName, 180);
+  const employeeName = cleanString(body.employeeName, 180);
+  const startsAt = body.startsAt;
+  const endsAt = body.endsAt;
+
+  if (!/^\\d{4}$/.test(code) || !customerName || !serviceName ||
+      (!customerEmail && !customerPhone) ||
+      (customerEmail && !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(customerEmail)) ||
+      !isValidDateTime(startsAt) || !isValidDateTime(endsAt) ||
+      Date.parse(endsAt) <= Date.parse(startsAt)) {
+    return res.status(400).json({
+      error: "INVALID_BOOKING_DETAILS",
+      message: "Χρειάζονται επιχείρηση, όνομα, υπηρεσία, email ή τηλέφωνο και έγκυρη ώρα έναρξης/λήξης."
+    });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const businessResult = await client.query(
+      "SELECT id, services FROM nela_businesses WHERE public_code = $1 AND status = 'active' FOR SHARE",
+      [code]
+    );
+    if (!businessResult.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
+    }
+    const businessId = businessResult.rows[0].id;
+
+    // Serialize competing booking attempts for this business to prevent race-condition double bookings.
+    await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [businessId]);
+
+    const overlap = await client.query(
+      `SELECT id FROM nela_bookings
+       WHERE business_id = $1 AND status IN ('pending','confirmed')
+         AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
+         AND ($4 = '' OR COALESCE(employee_name, '') = $4)
+       LIMIT 1`,
+      [businessId, startsAt, endsAt, employeeName]
+    );
+    if (overlap.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "TIME_SLOT_UNAVAILABLE", message: "Η συγκεκριμένη ώρα δεν είναι πλέον διαθέσιμη. Επίλεξε άλλη ώρα." });
+    }
+
+    let customerId = null;
+    if (customerEmail) {
+      const customerResult = await client.query(
+        `INSERT INTO nela_customers (email, full_name, phone)
+         VALUES ($1,$2,$3)
+         ON CONFLICT (email) DO UPDATE SET
+           full_name = COALESCE(NULLIF(EXCLUDED.full_name,''), nela_customers.full_name),
+           phone = COALESCE(NULLIF(EXCLUDED.phone,''), nela_customers.phone),
+           updated_at = NOW()
+         RETURNING id`,
+        [customerEmail, customerName, customerPhone || null]
+      );
+      customerId = customerResult.rows[0].id;
+    }
+
+    const result = await client.query(
+      `INSERT INTO nela_bookings
+        (business_id, customer_id, customer_name, customer_email, customer_phone,
+         service_name, employee_name, starts_at, ends_at, status, notes)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10)
+       RETURNING id, business_id, customer_name, service_name, employee_name,
+                 starts_at, ends_at, status, created_at`,
+      [businessId, customerId, customerName, customerEmail || null, customerPhone || null,
+       serviceName, employeeName || null, startsAt, endsAt, cleanString(body.notes,1000) || null]
+    );
+    await client.query("COMMIT");
+    return res.status(201).json({
+      booking: result.rows[0],
+      message: "Το αίτημα κράτησης καταχωρίστηκε. Περιμένει επιβεβαίωση από την επιχείρηση."
+    });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("NELA booking creation failed:", error.message);
+    return res.status(500).json({ error: "BOOKING_CREATION_FAILED" });
+  } finally {
+    client.release();
+  }
+});
+
+// Temporary administrative booking management. Owner-scoped authentication will replace
+// this gate before the business dashboard exposes booking-management actions.
+app.get("/api/admin/businesses/:id/bookings", requireDatabase, requireAdmin, async (req, res) => {
+  const businessId = Number(req.params.id);
+  if (!Number.isSafeInteger(businessId) || businessId < 1) return res.status(400).json({ error: "INVALID_BUSINESS_ID" });
+  const from = req.query.from;
+  const to = req.query.to;
+  if ((from && !isValidDateTime(from)) || (to && !isValidDateTime(to)) ||
+      (from && to && Date.parse(to) <= Date.parse(from))) {
+    return res.status(400).json({ error: "INVALID_DATE_RANGE" });
+  }
+  try {
+    const result = await pool.query(
+      `SELECT id, customer_name, customer_email, customer_phone, service_name,
+              employee_name, starts_at, ends_at, status, notes, created_at
+       FROM nela_bookings
+       WHERE business_id = $1
+         AND ($2::timestamptz IS NULL OR starts_at >= $2::timestamptz)
+         AND ($3::timestamptz IS NULL OR starts_at < $3::timestamptz)
+       ORDER BY starts_at ASC LIMIT 500`,
+      [businessId, from || null, to || null]
+    );
+    return res.json({ bookings: result.rows });
+  } catch (error) {
+    console.error("NELA business bookings lookup failed:", error.message);
+    return res.status(500).json({ error: "BOOKINGS_LOOKUP_FAILED" });
+  }
+});
+
+app.patch("/api/admin/bookings/:id/status", requireDatabase, requireAdmin, async (req, res) => {
+  const bookingId = Number(req.params.id);
+  const status = cleanString(req.body?.status, 24);
+  const allowed = ["confirmed", "cancelled", "completed", "no_show"];
+  if (!Number.isSafeInteger(bookingId) || bookingId < 1 || !allowed.includes(status)) {
+    return res.status(400).json({ error: "INVALID_BOOKING_STATUS" });
+  }
+  try {
+    const result = await pool.query(
+      `UPDATE nela_bookings SET status = $2, updated_at = NOW()
+       WHERE id = $1 AND status IN ('pending','confirmed')
+       RETURNING id, business_id, status, starts_at, ends_at`,
+      [bookingId, status]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "ACTIVE_BOOKING_NOT_FOUND" });
+    return res.json({ booking: result.rows[0] });
+  } catch (error) {
+    console.error("NELA booking status update failed:", error.message);
+    return res.status(500).json({ error: "BOOKING_UPDATE_FAILED" });
+  }
+});
+
 initializeDatabase().catch((error) => {
   databaseReady = false;
   console.error("NELA PostgreSQL initialization failed:", error.message);
