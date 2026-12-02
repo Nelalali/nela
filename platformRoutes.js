@@ -156,7 +156,11 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     const q=await pool.query("SELECT id,employee_name,starts_at,ends_at,reason,created_at FROM nela_availability_blocks WHERE business_id=$1 ORDER BY starts_at LIMIT 1000",[req.owner.business.id]);return res.json({blocks:q.rows});
   });
   app.post("/api/owner/availability-blocks",requireDatabase,ownerAuth,async(req,res)=>{
-    const start=req.body?.startsAt,end=req.body?.endsAt,employee=cleanString(req.body?.employeeName,180),business=req.owner.business.id;
+    const business=req.owner.business.id;
+    const plan=await pool.query("SELECT p.features,s.status,s.current_period_end FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id WHERE s.business_id=$1",[business]);
+    if(!plan.rowCount||!["trialing","active"].includes(plan.rows[0].status)||(plan.rows[0].current_period_end&&new Date(plan.rows[0].current_period_end)<new Date()))return res.status(403).json({error:"SUBSCRIPTION_INACTIVE"});
+    if(plan.rows[0].features?.calendar===false)return res.status(403).json({error:"FEATURE_NOT_INCLUDED",feature:"calendar"});
+    const start=req.body?.startsAt,end=req.body?.endsAt,employee=cleanString(req.body?.employeeName,180);
     if(!start||!end||!Number.isFinite(Date.parse(start))||!Number.isFinite(Date.parse(end))||Date.parse(end)<=Date.parse(start))return res.status(400).json({error:"INVALID_AVAILABILITY_BLOCK"});
     const client=await pool.connect();try{
       await client.query("BEGIN");await client.query("SELECT pg_advisory_xact_lock($1::bigint)",[business]);
