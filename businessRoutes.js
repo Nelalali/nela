@@ -363,6 +363,24 @@ router.post("/bookings", async (req, res) => {
   }
 });
 
+router.patch("/bookings/:id", requireAuth, async (req, res) => {
+  const status = clean(req.body?.status, 20).toLowerCase();
+  if (!["cancelled","completed","no_show","confirmed"].includes(status)) {
+    return res.status(400).json({ error: "INVALID_BOOKING_STATUS" });
+  }
+  try {
+    const result = await pool.query(
+      "UPDATE bookings SET status=$1 WHERE id=$2 AND business_id=$3 RETURNING id,business_id,customer_name,customer_email,customer_phone,service,booking_date,booking_time,status,created_at",
+      [status, req.params.id, req.businessAuth.sub]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "BOOKING_NOT_FOUND" });
+    res.json({ booking: result.rows[0] });
+  } catch (error) {
+    console.error("NELA booking update error:", error);
+    res.status(500).json({ error: "BOOKING_UPDATE_FAILED" });
+  }
+});
+
 router.get("/bookings/business", requireAuth, async (req, res) => {
   try {
     const result = await pool.query(
