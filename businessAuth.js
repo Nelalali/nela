@@ -81,7 +81,7 @@ export async function initializeBusinessAuthSchema(pool) {
     INSERT INTO nela_subscription_plans (code,name,billing_period,price_cents,trial_days,limits,features)
     VALUES ('starter','Starter','month',0,14,
       '{"locations":1,"employees":3,"monthlyBookings":100,"monthlyAiMessages":300}'::jsonb,
-      '{"onlineBooking":true,"calendar":true,"analytics":true}'::jsonb)
+      '{"onlineBooking":true,"calendar":true,"analytics":true,"aiReceptionist":true,"staffManagement":true}'::jsonb)
     ON CONFLICT (code) DO NOTHING;
 
     CREATE TABLE IF NOT EXISTS nela_business_subscriptions (
