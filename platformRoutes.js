@@ -82,7 +82,7 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     await pool.query("INSERT INTO nela_auth_tokens(subject_type,subject_id,purpose,token_hash,expires_at) VALUES($1,$2,$3,$4,NOW()+INTERVAL '30 minutes')",[type,id,purpose,tokenHash(raw)]);
     const base=(process.env.FRONTEND_URL||"").split(",")[0].trim().replace(/\/$/,"");
     if(!base)throw new Error("FRONTEND_URL_NOT_CONFIGURED");
-    const url=base+"/?auth="+purpose+"&token="+encodeURIComponent(raw);
+    const url=base+"/?auth="+purpose+"&accountType="+(type==="owner"?"business":"customer")+"&token="+encodeURIComponent(raw);
     await sendMail(email,purpose==="verify_email"?"Επιβεβαίωση email NELA":"Επαναφορά κωδικού NELA",`Άνοιξε τον σύνδεσμο για να ολοκληρώσεις την ενέργεια: ${url}`);
   }
 
