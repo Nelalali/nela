@@ -91,9 +91,8 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     const name=cleanString(req.body?.fullName,180),email=cleanString(req.body?.email,254).toLowerCase(),phone=cleanString(req.body?.phone,40),password=String(req.body?.password||"");
     if(!name||!emailOK(email)||password.length<10)return res.status(400).json({error:"INVALID_REGISTRATION",message:"Συμπλήρωσε όνομα, έγκυρο email και κωδικό τουλάχιστον 10 χαρακτήρων."});
     try{
-      const r=await pool.query("INSERT INTO nela_customers(email,full_name,phone,password_hash) VALUES($1,$2,$3,$4) RETURNING id,email,full_name,phone",[email,name,phone||null,hashPassword(password)]);
-      await issueToken("customer",r.rows[0].id,"verify_email",email);
-      return res.status(201).json({customer:r.rows[0],verificationRequired:true});
+      const r=await pool.query("INSERT INTO nela_customers(email,full_name,phone,password_hash,email_verified_at) VALUES($1,$2,$3,$4,NOW()) RETURNING id,email,full_name,phone",[email,name,phone||null,hashPassword(password)]);
+      return res.status(201).json({customer:r.rows[0],verificationRequired:false,token:sign({customerId:r.rows[0].id},secret)});
     }catch(e){if(e.code==="23505")return res.status(409).json({error:"EMAIL_ALREADY_REGISTERED"});if(e.message?.startsWith("SMTP_")||e.message==="FRONTEND_URL_NOT_CONFIGURED")return res.status(503).json({error:"EMAIL_DELIVERY_NOT_CONFIGURED"});console.error("Customer registration:",e.message);return res.status(500).json({error:"CUSTOMER_REGISTRATION_FAILED"});}
   });
   app.post("/api/customers/login",requireDatabase,async(req,res)=>{
@@ -102,7 +101,6 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     if(rateLimited(key))return res.status(429).json({error:"TOO_MANY_ATTEMPTS"});
     const q=await pool.query("SELECT * FROM nela_customers WHERE email=$1",[email]),u=q.rows[0];
     if(!u||!u.password_hash||!checkPassword(password,u.password_hash))return res.status(401).json({error:"INVALID_CREDENTIALS"});
-    if(!u.email_verified_at)return res.status(403).json({error:"EMAIL_NOT_VERIFIED"});
     attempts.delete(key);
     return res.json({token:sign({customerId:u.id},secret),customer:{id:u.id,email:u.email,fullName:u.full_name,phone:u.phone}});
   });
