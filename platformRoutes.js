@@ -180,8 +180,10 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
   app.post("/api/owner/staff",requireDatabase,ownerAuth,async(req,res)=>{
     const name=cleanString(req.body?.fullName,180),email=cleanString(req.body?.email,254).toLowerCase(),role=cleanString(req.body?.role,60)||"employee",business=req.owner.business.id;
     if(!name)return res.status(400).json({error:"STAFF_NAME_REQUIRED"});
-    const plan=await pool.query("SELECT p.limits FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id WHERE s.business_id=$1",[business]);
-    const max=Number(plan.rows[0]?.limits?.employees??3),count=await pool.query("SELECT COUNT(*)::int AS n FROM nela_business_staff WHERE business_id=$1 AND active=TRUE",[business]);
+    const plan=await pool.query("SELECT p.limits,p.features,s.status,s.current_period_end FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id WHERE s.business_id=$1",[business]);
+    if(!plan.rowCount||!["trialing","active"].includes(plan.rows[0].status)||(plan.rows[0].current_period_end&&new Date(plan.rows[0].current_period_end)<new Date()))return res.status(403).json({error:"SUBSCRIPTION_INACTIVE"});
+    if(plan.rows[0].features?.staffManagement===false)return res.status(403).json({error:"FEATURE_NOT_INCLUDED",feature:"staffManagement"});
+    const max=Number(plan.rows[0].limits?.employees??3),count=await pool.query("SELECT COUNT(*)::int AS n FROM nela_business_staff WHERE business_id=$1 AND active=TRUE",[business]);
     if(count.rows[0].n>=max)return res.status(403).json({error:"PLAN_LIMIT_REACHED",limit:"employees",max});
     const q=await pool.query("INSERT INTO nela_business_staff(business_id,full_name,email,role) VALUES($1,$2,$3,$4) RETURNING id,full_name,email,role,active",[business,name,email||null,role]);return res.status(201).json({staff:q.rows[0]});
   });
