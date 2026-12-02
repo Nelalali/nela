@@ -188,12 +188,13 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
     if (tooManyAttempts(`${ip}:${email}`)) return res.status(429).json({ error: "TOO_MANY_ATTEMPTS", message: "Πολλές προσπάθειες. Δοκίμασε ξανά σε 15 λεπτά." });
     try {
       const result = await pool.query(
-        `SELECT o.id AS owner_id,o.full_name,o.email,o.password_hash,b.id AS business_id,b.public_code,b.display_name,b.status
+        `SELECT o.id AS owner_id,o.full_name,o.email,o.password_hash,o.email_verified_at,b.id AS business_id,b.public_code,b.display_name,b.status
          FROM nela_business_owners o JOIN nela_businesses b ON b.owner_id=o.id
          WHERE o.email=$1 ORDER BY b.created_at DESC LIMIT 1`, [email]
       );
       const row = result.rows[0];
       if (!row || !verifyPassword(password,row.password_hash)) return res.status(401).json({ error: "INVALID_CREDENTIALS", message: "Λανθασμένο email ή κωδικός." });
+      if (!row.email_verified_at) return res.status(403).json({ error: "EMAIL_NOT_VERIFIED", message: "Επιβεβαίωσε πρώτα το email σου." });
       loginAttempts.delete(`${ip}:${email}`);
       return res.json({
         token: signToken({ ownerId:row.owner_id,businessId:row.business_id },authSecret),
