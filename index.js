@@ -469,7 +469,7 @@ app.get("/api/businesses/search", requireDatabase, async (req, res) => {
   const area = cleanString(req.query.area, 120);
   try {
     const result = await pool.query(
-      `SELECT public_code, display_name, category, address, area, city, phone, email,
+      `SELECT id, public_code, display_name, category, address, area, city, phone, email,
               website, description, services, opening_hours
        FROM nela_businesses
        WHERE status = 'active'
@@ -616,6 +616,28 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
       return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
     }
     const businessId = businessResult.rows[0].id;
+    const offeredServices = Array.isArray(businessResult.rows[0].services) ? businessResult.rows[0].services : [];
+    const selectedService = offeredServices.find(item =>
+      String(typeof item === "string" ? item : item?.name || "").trim().toLowerCase() === serviceName.toLowerCase()
+    );
+    if (offeredServices.length && !selectedService) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({error:"SERVICE_NOT_OFFERED",message:"Η υπηρεσία δεν υπάρχει στον κατάλογο της επιχείρησης."});
+    }
+    const expectedDuration = Math.max(5,Number(typeof selectedService === "object" ? selectedService.duration : 30) || 30);
+    const requestedDuration = (Date.parse(endsAt)-Date.parse(startsAt))/60000;
+    if (selectedService && Math.abs(requestedDuration-expectedDuration)>1) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({error:"INVALID_SERVICE_DURATION",message:"Η διάρκεια της κράτησης δεν συμφωνεί με την υπηρεσία."});
+    }
+    const activeStaff = await client.query("SELECT COUNT(*)::int AS count FROM nela_business_staff WHERE business_id=$1 AND active=TRUE",[businessId]);
+    if (employeeName && activeStaff.rows[0].count) {
+      const assigned = await client.query("SELECT id FROM nela_business_staff WHERE business_id=$1 AND full_name=$2 AND active=TRUE",[businessId,employeeName]);
+      if (!assigned.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({error:"EMPLOYEE_NOT_FOUND"});
+      }
+    }
 
     const subscription = await client.query(
       `SELECT s.status,s.current_period_start,s.current_period_end,p.limits
