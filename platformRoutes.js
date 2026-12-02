@@ -56,6 +56,7 @@ export async function initializePlatformSchema(pool){
 export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
   const secret=process.env.NELA_AUTH_SECRET;
   const ownerAuth=async(req,res,next)=>{
+    if(!secret)return res.status(503).json({error:"AUTH_NOT_CONFIGURED"});
     const claims=verify(req.get("authorization")?.replace(/^Bearer\s+/i,""),secret||"");
     if(!claims?.ownerId||!claims?.businessId)return res.status(401).json({error:"UNAUTHORIZED"});
     const q=await pool.query("SELECT id,public_code,display_name,status FROM nela_businesses WHERE id=$1 AND owner_id=$2",[claims.businessId,claims.ownerId]);
@@ -63,6 +64,7 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     req.owner={id:claims.ownerId,business:q.rows[0]};next();
   };
   const customerAuth=async(req,res,next)=>{
+    if(!secret)return res.status(503).json({error:"AUTH_NOT_CONFIGURED"});
     const claims=verify(req.get("authorization")?.replace(/^Bearer\s+/i,""),secret||"");
     if(!claims?.customerId)return res.status(401).json({error:"UNAUTHORIZED"});
     const q=await pool.query("SELECT id,email,full_name,phone,email_verified_at FROM nela_customers WHERE id=$1",[claims.customerId]);
@@ -85,6 +87,7 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
   }
 
   app.post("/api/customers/register",requireDatabase,async(req,res)=>{
+    if(!secret)return res.status(503).json({error:"AUTH_NOT_CONFIGURED"});
     const name=cleanString(req.body?.fullName,180),email=cleanString(req.body?.email,254).toLowerCase(),phone=cleanString(req.body?.phone,40),password=String(req.body?.password||"");
     if(!name||!emailOK(email)||password.length<10)return res.status(400).json({error:"INVALID_REGISTRATION",message:"Συμπλήρωσε όνομα, έγκυρο email και κωδικό τουλάχιστον 10 χαρακτήρων."});
     try{
@@ -94,6 +97,7 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     }catch(e){if(e.code==="23505")return res.status(409).json({error:"EMAIL_ALREADY_REGISTERED"});if(e.message?.startsWith("SMTP_")||e.message==="FRONTEND_URL_NOT_CONFIGURED")return res.status(503).json({error:"EMAIL_DELIVERY_NOT_CONFIGURED"});console.error("Customer registration:",e.message);return res.status(500).json({error:"CUSTOMER_REGISTRATION_FAILED"});}
   });
   app.post("/api/customers/login",requireDatabase,async(req,res)=>{
+    if(!secret)return res.status(503).json({error:"AUTH_NOT_CONFIGURED"});
     const email=cleanString(req.body?.email,254).toLowerCase(),password=String(req.body?.password||""),key="customer:"+req.ip+":"+email;
     if(rateLimited(key))return res.status(429).json({error:"TOO_MANY_ATTEMPTS"});
     const q=await pool.query("SELECT * FROM nela_customers WHERE email=$1",[email]),u=q.rows[0];
