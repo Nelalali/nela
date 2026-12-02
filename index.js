@@ -259,3 +259,233 @@ app.post("/support", async (req, res) => {
 app.listen(PORT, () => {
   console.log(`NELA AI backend listening on port ${PORT}`);
 });
+
+
+// -----------------------------------------------------------------------------
+// PostgreSQL foundation: persistent businesses, customers, services and bookings
+// -----------------------------------------------------------------------------
+import pg from "pg";
+const { Pool } = pg;
+const pool = process.env.DATABASE_URL
+  ? new Pool({
+      connectionString: process.env.DATABASE_URL,
+      max: 5,
+      idleTimeoutMillis: 30000,
+      connectionTimeoutMillis: 10000,
+      // Render internal database connections normally do not require SSL.
+      ...(process.env.PGSSLMODE === "require" ? { ssl: { rejectUnauthorized: false } } : {}),
+    })
+  : null;
+
+let databaseReady = false;
+
+async function initializeDatabase() {
+  if (!pool) {
+    console.warn("NELA DATABASE_URL is not configured; persistent API routes are disabled.");
+    return;
+  }
+  await pool.query(`
+    CREATE SEQUENCE IF NOT EXISTS nela_business_code_seq
+      START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9999 NO CYCLE;
+
+    CREATE TABLE IF NOT EXISTS nela_businesses (
+      id BIGSERIAL PRIMARY KEY,
+      public_code CHAR(4) UNIQUE,
+      display_name VARCHAR(180) NOT NULL,
+      legal_name VARCHAR(180),
+      category VARCHAR(100) NOT NULL,
+      address VARCHAR(240),
+      area VARCHAR(120),
+      city VARCHAR(120),
+      postal_code VARCHAR(20),
+      phone VARCHAR(40),
+      email VARCHAR(254),
+      website VARCHAR(500),
+      description TEXT,
+      services JSONB NOT NULL DEFAULT '[]'::jsonb,
+      opening_hours JSONB NOT NULL DEFAULT '{}'::jsonb,
+      employee_count INTEGER,
+      status VARCHAR(24) NOT NULL DEFAULT 'pending_review'
+        CHECK (status IN ('pending_review', 'active', 'rejected', 'suspended')),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE INDEX IF NOT EXISTS nela_businesses_status_idx ON nela_businesses(status);
+    CREATE INDEX IF NOT EXISTS nela_businesses_city_category_idx ON nela_businesses(city, category);
+
+    CREATE TABLE IF NOT EXISTS nela_customers (
+      id BIGSERIAL PRIMARY KEY,
+      email VARCHAR(254) UNIQUE,
+      full_name VARCHAR(180),
+      phone VARCHAR(40),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS nela_bookings (
+      id BIGSERIAL PRIMARY KEY,
+      business_id BIGINT NOT NULL REFERENCES nela_businesses(id) ON DELETE CASCADE,
+      customer_id BIGINT REFERENCES nela_customers(id) ON DELETE SET NULL,
+      customer_name VARCHAR(180) NOT NULL,
+      customer_email VARCHAR(254),
+      customer_phone VARCHAR(40),
+      service_name VARCHAR(180) NOT NULL,
+      employee_name VARCHAR(180),
+      starts_at TIMESTAMPTZ NOT NULL,
+      ends_at TIMESTAMPTZ NOT NULL,
+      status VARCHAR(24) NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'confirmed', 'cancelled', 'completed', 'no_show')),
+      notes TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK (ends_at > starts_at)
+    );
+
+    CREATE INDEX IF NOT EXISTS nela_bookings_business_start_idx
+      ON nela_bookings(business_id, starts_at);
+    CREATE INDEX IF NOT EXISTS nela_bookings_customer_email_idx
+      ON nela_bookings(customer_email);
+  `);
+  databaseReady = true;
+  console.log("NELA PostgreSQL schema initialized.");
+}
+
+function requireDatabase(req, res, next) {
+  if (!pool || !databaseReady) {
+    return res.status(503).json({ error: "DATABASE_UNAVAILABLE", message: "Η βάση δεδομένων δεν είναι ακόμη διαθέσιμη." });
+  }
+  next();
+}
+
+function cleanString(value, max = 500) {
+  return typeof value === "string" ? value.trim().slice(0, max) : "";
+}
+
+app.get("/health", async (_req, res, next) => {
+  // The original health response is extended below with database status.
+  try {
+    let database = "not_configured";
+    if (pool) {
+      await pool.query("SELECT 1");
+      database = databaseReady ? "connected" : "initializing";
+    }
+    return res.json({
+      status: "ok",
+      aiConfigured: configuredProviders().length > 0,
+      providers: configuredProviders().map(({ name, model }) => ({ name, model })),
+      providerCount: configuredProviders().length,
+      database,
+    });
+  } catch (error) {
+    console.error("NELA database health check failed:", error.message);
+    return res.status(503).json({ status: "degraded", database: "error" });
+  }
+});
+
+app.post("/api/businesses/register", requireDatabase, async (req, res) => {
+  const body = req.body || {};
+  const displayName = cleanString(body.displayName || body.businessName, 180);
+  const category = cleanString(body.category, 100);
+  const email = cleanString(body.email, 254).toLowerCase();
+  if (!displayName || !category || !email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return res.status(400).json({ error: "INVALID_BUSINESS_DETAILS", message: "Χρειάζονται επωνυμία, κατηγορία και έγκυρο email." });
+  }
+
+  const services = Array.isArray(body.services) ? body.services.slice(0, 100) : [];
+  const openingHours = body.openingHours && typeof body.openingHours === "object" && !Array.isArray(body.openingHours)
+    ? body.openingHours : {};
+  const employeeCount = Number.isInteger(Number(body.employeeCount)) && Number(body.employeeCount) > 0
+    ? Math.min(Number(body.employeeCount), 500) : null;
+
+  try {
+    const codeResult = await pool.query("SELECT LPAD(nextval('nela_business_code_seq')::text, 4, '0') AS code");
+    const publicCode = codeResult.rows[0].code;
+    const result = await pool.query(
+      `INSERT INTO nela_businesses
+        (public_code, display_name, legal_name, category, address, area, city, postal_code,
+         phone, email, website, description, services, opening_hours, employee_count, status)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15,'pending_review')
+       RETURNING id, public_code, display_name, category, status, created_at`,
+      [
+        publicCode, displayName, cleanString(body.legalName,180) || null, category,
+        cleanString(body.address,240) || null, cleanString(body.area,120) || null,
+        cleanString(body.city,120) || null, cleanString(body.postalCode,20) || null,
+        cleanString(body.phone,40) || null, email, cleanString(body.website,500) || null,
+        cleanString(body.description,4000) || null, JSON.stringify(services),
+        JSON.stringify(openingHours), employeeCount,
+      ]
+    );
+    return res.status(201).json({ business: result.rows[0], message: "Η αίτηση καταχωρίστηκε και περιμένει έγκριση." });
+  } catch (error) {
+    console.error("NELA business registration failed:", error.message);
+    return res.status(500).json({ error: "BUSINESS_REGISTRATION_FAILED" });
+  }
+});
+
+app.get("/api/businesses/search", requireDatabase, async (req, res) => {
+  const q = cleanString(req.query.q, 120);
+  const category = cleanString(req.query.category, 100);
+  const city = cleanString(req.query.city, 120);
+  const area = cleanString(req.query.area, 120);
+  try {
+    const result = await pool.query(
+      `SELECT public_code, display_name, category, address, area, city, phone, email,
+              website, description, services, opening_hours
+       FROM nela_businesses
+       WHERE status = 'active'
+         AND ($1 = '' OR display_name ILIKE '%' || $1 || '%' OR public_code = $1)
+         AND ($2 = '' OR category ILIKE $2)
+         AND ($3 = '' OR city ILIKE '%' || $3 || '%')
+         AND ($4 = '' OR area ILIKE '%' || $4 || '%')
+       ORDER BY display_name ASC LIMIT 50`,
+      [q, category, city, area]
+    );
+    return res.json({ businesses: result.rows });
+  } catch (error) {
+    console.error("NELA business search failed:", error.message);
+    return res.status(500).json({ error: "BUSINESS_SEARCH_FAILED" });
+  }
+});
+
+app.get("/api/businesses/:publicCode", requireDatabase, async (req, res) => {
+  const code = cleanString(req.params.publicCode, 4);
+  if (!/^\d{4}$/.test(code)) return res.status(400).json({ error: "INVALID_BUSINESS_CODE" });
+  try {
+    const result = await pool.query(
+      `SELECT public_code, display_name, category, address, area, city, postal_code,
+              phone, email, website, description, services, opening_hours, employee_count
+       FROM nela_businesses WHERE public_code = $1 AND status = 'active' LIMIT 1`,
+      [code]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
+    return res.json({ business: result.rows[0] });
+  } catch (error) {
+    console.error("NELA business lookup failed:", error.message);
+    return res.status(500).json({ error: "BUSINESS_LOOKUP_FAILED" });
+  }
+});
+
+app.post("/api/admin/businesses/:id/approve", requireDatabase, async (req, res) => {
+  const configuredKey = process.env.NELA_ADMIN_KEY;
+  const suppliedKey = req.get("authorization")?.replace(/^Bearer\s+/i, "");
+  if (!configuredKey || !suppliedKey || suppliedKey !== configuredKey) {
+    return res.status(401).json({ error: "UNAUTHORIZED" });
+  }
+  const id = Number(req.params.id);
+  if (!Number.isSafeInteger(id) || id < 1) return res.status(400).json({ error: "INVALID_BUSINESS_ID" });
+  try {
+    const result = await pool.query(
+      `UPDATE nela_businesses SET status = 'active', updated_at = NOW()
+       WHERE id = $1 AND status = 'pending_review'
+       RETURNING id, public_code, display_name, status`,
+      [id]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "PENDING_BUSINESS_NOT_FOUND" });
+    return res.json({ business: result.rows[0] });
+  } catch (error) {
+    console.error("NELA business approval failed:", error.message);
+    return res.status(500).json({ error: "BUSINESS_APPROVAL_FAILED" });
+  }
+});
+
