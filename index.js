@@ -243,11 +243,25 @@ app.post("/chat", async (req, res) => {
       }
       if (sub.rows[0].features?.aiReceptionist === false) return res.status(403).json({error:"FEATURE_NOT_INCLUDED",feature:"aiReceptionist"});
       const max = Number(sub.rows[0].limits?.monthlyAiMessages ?? 300);
-      const used = await pool.query(
-        "SELECT COALESCE(SUM(quantity),0)::int AS count FROM nela_usage_events WHERE business_id=$1 AND event_type='ai_message' AND created_at>=COALESCE($2::timestamptz,date_trunc('month',NOW()))",
-        [aiUsageBusinessId,sub.rows[0].current_period_start]
-      );
-      if (used.rows[0].count >= max) return res.status(403).json({error:"PLAN_LIMIT_REACHED",limit:"monthlyAiMessages",max});
+      const usageClient = await pool.connect();
+      try {
+        await usageClient.query("BEGIN");
+        await usageClient.query("SELECT pg_advisory_xact_lock($1::bigint)",[aiUsageBusinessId]);
+        const used = await usageClient.query(
+          "SELECT COALESCE(SUM(quantity),0)::int AS count FROM nela_usage_events WHERE business_id=$1 AND event_type='ai_message' AND created_at>=COALESCE($2::timestamptz,date_trunc('month',NOW()))",
+          [aiUsageBusinessId,sub.rows[0].current_period_start]
+        );
+        if (used.rows[0].count >= max) {
+          await usageClient.query("ROLLBACK");
+          return res.status(403).json({error:"PLAN_LIMIT_REACHED",limit:"monthlyAiMessages",max});
+        }
+        await usageClient.query("INSERT INTO nela_usage_events(business_id,event_type,quantity) VALUES($1,'ai_message',1)",[aiUsageBusinessId]);
+        await usageClient.query("COMMIT");
+      } catch (usageError) {
+        await usageClient.query("ROLLBACK").catch(()=>{});
+        console.error("NELA AI usage reservation failed:",usageError.message);
+        return res.status(503).json({error:"USAGE_CHECK_UNAVAILABLE"});
+      } finally { usageClient.release(); }
     }
   }
 
@@ -258,10 +272,6 @@ app.post("/chat", async (req, res) => {
       temperature: 0.65,
       maxOutputTokens: 900,
     });
-    if (aiUsageBusinessId) await pool.query(
-      "INSERT INTO nela_usage_events(business_id,event_type,quantity) VALUES($1,'ai_message',1)",
-      [aiUsageBusinessId]
-    );
     return res.json({ answer: result.answer, provider: result.provider });
   } catch (error) {
     console.error("NELA AI fallback chain failed:", error?.message || error);
