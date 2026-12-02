@@ -593,7 +593,7 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
       `SELECT id FROM nela_bookings
        WHERE business_id = $1 AND status IN ('pending','confirmed')
          AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
-         AND ($4 = '' OR COALESCE(employee_name, '') = $4)
+         AND ($4 = '' OR employee_name IS NULL OR employee_name = '' OR employee_name = $4)
        LIMIT 1`,
       [businessId, startsAt, endsAt, employeeName]
     );
@@ -737,7 +737,7 @@ app.post("/api/admin/businesses/:id/availability-blocks", requireDatabase, requi
       `SELECT id FROM nela_bookings
        WHERE business_id = $1 AND status IN ('pending','confirmed')
          AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
-         AND ($4 = '' OR COALESCE(employee_name, '') = $4)
+         AND ($4 = '' OR employee_name IS NULL OR employee_name = '' OR employee_name = $4)
        LIMIT 1`,
       [businessId, startsAt, endsAt, employeeName]
     );
