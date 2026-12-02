@@ -359,6 +359,20 @@ async function initializeDatabase() {
       ON nela_bookings(business_id, starts_at);
     CREATE INDEX IF NOT EXISTS nela_bookings_customer_email_idx
       ON nela_bookings(customer_email);
+    
+    CREATE TABLE IF NOT EXISTS nela_availability_blocks (
+      id BIGSERIAL PRIMARY KEY,
+      business_id BIGINT NOT NULL REFERENCES nela_businesses(id) ON DELETE CASCADE,
+      employee_name VARCHAR(180),
+      starts_at TIMESTAMPTZ NOT NULL,
+      ends_at TIMESTAMPTZ NOT NULL,
+      reason VARCHAR(500),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK (ends_at > starts_at)
+    );
+    CREATE INDEX IF NOT EXISTS nela_availability_blocks_business_start_idx
+      ON nela_availability_blocks(business_id, starts_at);
+
   `);
   databaseReady = true;
   console.log("NELA PostgreSQL schema initialized.");
@@ -491,13 +505,13 @@ app.post("/api/admin/businesses/:id/approve", requireDatabase, async (req, res) 
 // -----------------------------------------------------------------------------
 function isValidDateTime(value) {
   return typeof value === "string" &&
-    /^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2}(?:\\.\\d{1,3})?)?(?:Z|[+-]\\d{2}:\\d{2})$/.test(value) &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/.test(value) &&
     Number.isFinite(Date.parse(value));
 }
 
 function requireAdmin(req, res, next) {
   const configuredKey = process.env.NELA_ADMIN_KEY;
-  const suppliedKey = req.get("authorization")?.replace(/^Bearer\\s+/i, "");
+  const suppliedKey = req.get("authorization")?.replace(/^Bearer\s+/i, "");
   if (!configuredKey || !suppliedKey || suppliedKey !== configuredKey) {
     return res.status(401).json({ error: "UNAUTHORIZED" });
   }
@@ -508,7 +522,7 @@ app.get("/api/businesses/:publicCode/availability", requireDatabase, async (req,
   const code = cleanString(req.params.publicCode, 4);
   const from = req.query.from;
   const to = req.query.to;
-  if (!/^\\d{4}$/.test(code) || !isValidDateTime(from) || !isValidDateTime(to) || Date.parse(to) <= Date.parse(from)) {
+  if (!/^\d{4}$/.test(code) || !isValidDateTime(from) || !isValidDateTime(to) || Date.parse(to) <= Date.parse(from)) {
     return res.status(400).json({ error: "INVALID_AVAILABILITY_RANGE", message: "Δώσε έγκυρο χρονικό διάστημα με ζώνη ώρας." });
   }
   try {
@@ -518,9 +532,14 @@ app.get("/api/businesses/:publicCode/availability", requireDatabase, async (req,
     );
     if (!business.rowCount) return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
     const result = await pool.query(
-      `SELECT starts_at, ends_at, employee_name
+      `SELECT starts_at, ends_at, employee_name, 'booking' AS source
        FROM nela_bookings
        WHERE business_id = $1 AND status IN ('pending','confirmed')
+         AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
+       UNION ALL
+       SELECT starts_at, ends_at, employee_name, 'blocked' AS source
+       FROM nela_availability_blocks
+       WHERE business_id = $1
          AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
        ORDER BY starts_at`,
       [business.rows[0].id, from, to]
@@ -543,9 +562,9 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
   const startsAt = body.startsAt;
   const endsAt = body.endsAt;
 
-  if (!/^\\d{4}$/.test(code) || !customerName || !serviceName ||
+  if (!/^\d{4}$/.test(code) || !customerName || !serviceName ||
       (!customerEmail && !customerPhone) ||
-      (customerEmail && !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(customerEmail)) ||
+      (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) ||
       !isValidDateTime(startsAt) || !isValidDateTime(endsAt) ||
       Date.parse(endsAt) <= Date.parse(startsAt)) {
     return res.status(400).json({
@@ -581,6 +600,18 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
     if (overlap.rowCount) {
       await client.query("ROLLBACK");
       return res.status(409).json({ error: "TIME_SLOT_UNAVAILABLE", message: "Η συγκεκριμένη ώρα δεν είναι πλέον διαθέσιμη. Επίλεξε άλλη ώρα." });
+    }
+    const blocked = await client.query(
+      `SELECT id FROM nela_availability_blocks
+       WHERE business_id = $1
+         AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
+         AND (employee_name IS NULL OR employee_name = '' OR $4 = '' OR employee_name = $4)
+       LIMIT 1`,
+      [businessId, startsAt, endsAt, employeeName]
+    );
+    if (blocked.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "TIME_SLOT_BLOCKED", message: "Η επιχείρηση έχει αποκλείσει τη συγκεκριμένη ώρα. Επίλεξε άλλη ώρα." });
     }
 
     let customerId = null;
@@ -648,6 +679,105 @@ app.get("/api/admin/businesses/:id/bookings", requireDatabase, requireAdmin, asy
   } catch (error) {
     console.error("NELA business bookings lookup failed:", error.message);
     return res.status(500).json({ error: "BOOKINGS_LOOKUP_FAILED" });
+  }
+});
+
+
+ 
+// Manual calendar blocks: a business can close a full day, a time range,
+// or only one employee's schedule. Protected with the temporary admin key
+// until owner login and business-scoped authorization are implemented.
+app.get("/api/admin/businesses/:id/availability-blocks", requireDatabase, requireAdmin, async (req, res) => {
+  const businessId = Number(req.params.id);
+  if (!Number.isSafeInteger(businessId) || businessId < 1) return res.status(400).json({ error: "INVALID_BUSINESS_ID" });
+  const from = req.query.from;
+  const to = req.query.to;
+  if ((from && !isValidDateTime(from)) || (to && !isValidDateTime(to)) ||
+      (from && to && Date.parse(to) <= Date.parse(from))) {
+    return res.status(400).json({ error: "INVALID_DATE_RANGE" });
+  }
+  try {
+    const result = await pool.query(
+      `SELECT id, employee_name, starts_at, ends_at, reason, created_at
+       FROM nela_availability_blocks
+       WHERE business_id = $1
+         AND ($2::timestamptz IS NULL OR ends_at > $2::timestamptz)
+         AND ($3::timestamptz IS NULL OR starts_at < $3::timestamptz)
+       ORDER BY starts_at LIMIT 500`,
+      [businessId, from || null, to || null]
+    );
+    return res.json({ blocks: result.rows });
+  } catch (error) {
+    console.error("NELA availability blocks lookup failed:", error.message);
+    return res.status(500).json({ error: "AVAILABILITY_BLOCKS_LOOKUP_FAILED" });
+  }
+});
+
+app.post("/api/admin/businesses/:id/availability-blocks", requireDatabase, requireAdmin, async (req, res) => {
+  const businessId = Number(req.params.id);
+  const startsAt = req.body?.startsAt;
+  const endsAt = req.body?.endsAt;
+  const employeeName = cleanString(req.body?.employeeName, 180);
+  const reason = cleanString(req.body?.reason, 500);
+  if (!Number.isSafeInteger(businessId) || businessId < 1 ||
+      !isValidDateTime(startsAt) || !isValidDateTime(endsAt) ||
+      Date.parse(endsAt) <= Date.parse(startsAt)) {
+    return res.status(400).json({ error: "INVALID_AVAILABILITY_BLOCK", message: "Δώσε έγκυρη ημερομηνία και ώρα έναρξης/λήξης." });
+  }
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const business = await client.query("SELECT id FROM nela_businesses WHERE id = $1 FOR SHARE", [businessId]);
+    if (!business.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
+    }
+    await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [businessId]);
+    const conflict = await client.query(
+      `SELECT id FROM nela_bookings
+       WHERE business_id = $1 AND status IN ('pending','confirmed')
+         AND starts_at < $3::timestamptz AND ends_at > $2::timestamptz
+         AND ($4 = '' OR COALESCE(employee_name, '') = $4)
+       LIMIT 1`,
+      [businessId, startsAt, endsAt, employeeName]
+    );
+    if (conflict.rowCount) {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ error: "EXISTING_BOOKING_CONFLICT", message: "Υπάρχει ήδη κράτηση σε αυτό το διάστημα. Δεν έγινε αποκλεισμός." });
+    }
+    const result = await client.query(
+      `INSERT INTO nela_availability_blocks (business_id, employee_name, starts_at, ends_at, reason)
+       VALUES ($1,$2,$3,$4,$5)
+       RETURNING id, business_id, employee_name, starts_at, ends_at, reason, created_at`,
+      [businessId, employeeName || null, startsAt, endsAt, reason || null]
+    );
+    await client.query("COMMIT");
+    return res.status(201).json({ block: result.rows[0] });
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+    console.error("NELA availability block creation failed:", error.message);
+    return res.status(500).json({ error: "AVAILABILITY_BLOCK_CREATION_FAILED" });
+  } finally {
+    client.release();
+  }
+});
+
+app.delete("/api/admin/businesses/:id/availability-blocks/:blockId", requireDatabase, requireAdmin, async (req, res) => {
+  const businessId = Number(req.params.id);
+  const blockId = Number(req.params.blockId);
+  if (!Number.isSafeInteger(businessId) || businessId < 1 || !Number.isSafeInteger(blockId) || blockId < 1) {
+    return res.status(400).json({ error: "INVALID_BLOCK_ID" });
+  }
+  try {
+    const result = await pool.query(
+      "DELETE FROM nela_availability_blocks WHERE id = $1 AND business_id = $2 RETURNING id",
+      [blockId, businessId]
+    );
+    if (!result.rowCount) return res.status(404).json({ error: "AVAILABILITY_BLOCK_NOT_FOUND" });
+    return res.json({ success: true, deletedId: result.rows[0].id });
+  } catch (error) {
+    console.error("NELA availability block deletion failed:", error.message);
+    return res.status(500).json({ error: "AVAILABILITY_BLOCK_DELETE_FAILED" });
   }
 });
 
