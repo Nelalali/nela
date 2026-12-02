@@ -17,7 +17,7 @@ function verify(token,secret){
   const p=String(token||"").split(".");if(p.length!==3)return null;
   const sig=crypto.createHmac("sha256",secret).update(p[0]+"."+p[1]).digest(),given=Buffer.from(p[2],"base64url");
   if(sig.length!==given.length||!crypto.timingSafeEqual(sig,given))return null;
-  try{const c=JSON.parse(Buffer.from(p[1],"base64url").toString());return c.exp>Date.now()?c:null;}catch{return null;}
+  try{const c=JSON.parse(Buffer.from(p[1],"base64url").toString());const expiry=Number(c.exp)>1e12?Number(c.exp):Number(c.exp)*1000;return expiry>Date.now()?c:null;}catch{return null;}
 }
 function rateLimited(key){
   const now=Date.now(),recent=(attempts.get(key)||[]).filter(t=>now-t<WINDOW);
