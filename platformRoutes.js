@@ -127,7 +127,24 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
   app.post("/api/auth/forgot-password",requireDatabase,async(req,res)=>{
     const email=cleanString(req.body?.email,254).toLowerCase(),type=req.body?.accountType==="business"?"owner":"customer",table=type==="owner"?"nela_business_owners":"nela_customers";
     const q=await pool.query(`SELECT id FROM ${table} WHERE email=$1`,[email]);
-    if(q.rowCount){try{await issueToken(type,q.rows[0].id,"password_reset",email);}catch(e){return res.status(503).json({error:"EMAIL_DELIVERY_UNAVAILABLE"});}}
+    if(q.rowCount){
+      try{
+        await issueToken(type,q.rows[0].id,"password_reset",email);
+      }catch(e){
+        // Keep detailed SMTP diagnostics in server logs only. Never expose them to the client.
+        console.error("NELA password reset email failed:",{
+          message:e?.message||"Unknown email delivery error",
+          code:e?.code||null,
+          responseCode:e?.responseCode||null,
+          command:e?.command||null,
+          response:e?.response||null,
+          host:process.env.SMTP_HOST||null,
+          port:process.env.SMTP_PORT||"587",
+          secure:process.env.SMTP_SECURE==="true"
+        });
+        return res.status(503).json({error:"EMAIL_DELIVERY_UNAVAILABLE"});
+      }
+    }
     return res.json({success:true,message:"Αν υπάρχει λογαριασμός, θα σταλούν οδηγίες."});
   });
   app.post("/api/auth/reset-password",requireDatabase,async(req,res)=>{
