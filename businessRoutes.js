@@ -61,9 +61,22 @@ router.get("/directory", async (req, res) => {
     const values = [];
     const filters = ["status = 'active'"];
     if (term) {
-      values.push(`%${term}%`);
-      filters.push(`(business_name ILIKE $1 OR public_code = $2 OR area ILIKE $1 OR city ILIKE $1 OR category ILIKE $1 OR services::text ILIKE $1)`);
-      values.splice(1, 0, term.replace(/\D/g, "").slice(0, 4));
+      const rawWords = term.toLocaleLowerCase("el-GR").match(/[\\p{L}\\p{N}]{2,}/gu) || [];
+      const synonymMap = [
+        [/κουρεί|barber|κούρεμ/i, ["Barbershop", "Barber", "Κούρεμα"]],
+        [/κομμωτ|hair/i, ["Hair Salon", "Κομμωτήριο"]],
+        [/λογιστ|account/i, ["Accountant", "Λογιστήριο", "Λογιστικές"]],
+        [/οδοντ|dent/i, ["Dentist", "Οδοντίατρος"]],
+        [/παιδίατρ|pediatric/i, ["Pediatrician", "Παιδίατρος"]],
+        [/κτηνίατρ|vet/i, ["Veterinarian", "Veterinary Clinic"]],
+        [/νύχ|νυχ|nail/i, ["Nail Salon", "Nail Studio"]],
+      ];
+      const expanded = [...rawWords];
+      for (const [pattern, synonyms] of synonymMap) if (pattern.test(term)) expanded.push(...synonyms);
+      const patterns = [...new Set(expanded)].slice(0, 20).map((word) => `%${word}%`);
+      values.push(patterns);
+      values.push(term.replace(/\\D/g, "").slice(0, 4));
+      filters.push(`(business_name ILIKE ANY($1) OR public_code = $2 OR area ILIKE ANY($1) OR city ILIKE ANY($1) OR address ILIKE ANY($1) OR category ILIKE ANY($1) OR services::text ILIKE ANY($1))`);
     }
     if (category) {
       values.push(category);
@@ -88,11 +101,21 @@ router.get("/lookup/:term", async (req, res) => {
     if (/^\d{1,4}$/.test(term) || /^\d{4}$/.test(code)) {
       result = await pool.query("SELECT * FROM businesses WHERE status='active' AND public_code=$1 LIMIT 2", [code.padStart(4, "0")]);
     } else {
+      const words = term.toLocaleLowerCase("el-GR").match(/[\\p{L}\\p{N}]{2,}/gu) || [term];
+      const synonyms = [];
+      if (/κουρεί|barber|κούρεμ/i.test(term)) synonyms.push("Barbershop","Barber","Κούρεμα");
+      if (/κομμωτ|hair/i.test(term)) synonyms.push("Hair Salon","Κομμωτήριο");
+      if (/λογιστ|account/i.test(term)) synonyms.push("Accountant","Λογιστήριο","Λογιστικές");
+      if (/οδοντ|dent/i.test(term)) synonyms.push("Dentist","Οδοντίατρος");
+      if (/παιδίατρ|pediatric/i.test(term)) synonyms.push("Pediatrician","Παιδίατρος");
+      if (/κτηνίατρ|vet/i.test(term)) synonyms.push("Veterinarian","Veterinary Clinic");
+      if (/νύχ|νυχ|nail/i.test(term)) synonyms.push("Nail Salon","Nail Studio");
+      const patterns = [...new Set([...words,...synonyms])].slice(0,20).map((word) => `%${word}%`);
       result = await pool.query(
         `SELECT * FROM businesses WHERE status='active'
-         AND (business_name ILIKE $1 OR area ILIKE $1 OR city ILIKE $1 OR address ILIKE $1 OR category ILIKE $1 OR services::text ILIKE $1)
-         ORDER BY CASE WHEN business_name ILIKE $1 THEN 0 ELSE 1 END, business_name LIMIT 10`,
-        [`%${term}%`]
+         AND (business_name ILIKE ANY($1) OR area ILIKE ANY($1) OR city ILIKE ANY($1) OR address ILIKE ANY($1) OR category ILIKE ANY($1) OR services::text ILIKE ANY($1))
+         ORDER BY CASE WHEN business_name ILIKE ANY($1) THEN 0 ELSE 1 END, business_name LIMIT 10`,
+        [patterns]
       );
     }
     res.json({ businesses: result.rows.map(publicBusiness) });
@@ -229,33 +252,46 @@ router.patch("/me", requireAuth, async (req, res) => {
 router.get("/:id/availability", async (req, res) => {
   try {
     const date = clean(req.query.date, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return res.status(400).json({ error: "INVALID_DATE" });
+    const month = clean(req.query.month, 7);
+    if (!date && !/^\\d{4}-\\d{2}$/.test(month)) return res.status(400).json({ error: "INVALID_DATE_OR_MONTH" });
+    if (date && !/^\\d{4}-\\d{2}-\\d{2}$/.test(date)) return res.status(400).json({ error: "INVALID_DATE" });
     const businessResult = await pool.query("SELECT * FROM businesses WHERE id=$1 AND status='active'", [req.params.id]);
     const business = businessResult.rows[0];
     if (!business) return res.status(404).json({ error: "ACTIVE_BUSINESS_NOT_FOUND" });
-    const day = new Date(`${date}T12:00:00Z`).getUTCDay();
-    const weekday = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"][day];
-    const hours = business.opening_hours?.[weekday];
-    if (!hours || !hours.open || !hours.close) return res.json({ business: publicBusiness(business), date, slots: [] });
-    const [openH, openM] = String(hours.open).split(":").map(Number);
-    const [closeH, closeM] = String(hours.close).split(":").map(Number);
-    const duration = Math.max(10, Math.min(240, Number(hours.slotMinutes) || 30));
-    const start = openH * 60 + openM;
-    const end = closeH * 60 + closeM;
+
+    const startDate = date || `${month}-01`;
+    const start = new Date(`${startDate}T00:00:00Z`);
+    const end = date ? new Date(start.getTime() + 86400000) : new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
     const booked = await pool.query(
-      "SELECT to_char(booking_time,'HH24:MI') AS time FROM bookings WHERE business_id=$1 AND booking_date=$2 AND status='confirmed'",
-      [business.id, date]
+      "SELECT booking_date::text AS date, to_char(booking_time,'HH24:MI') AS time FROM bookings WHERE business_id=$1 AND booking_date >= $2 AND booking_date < $3 AND status='confirmed'",
+      [business.id, startDate, end.toISOString().slice(0,10)]
     );
-    const occupied = new Set(booked.rows.map((row) => row.time));
-    const now = new Date();
-    const isToday = date === now.toISOString().slice(0,10);
-    const nowMinutes = now.getHours() * 60 + now.getMinutes();
-    const slots = [];
-    for (let minute = start; minute + duration <= end; minute += duration) {
-      const time = `${String(Math.floor(minute/60)).padStart(2,"0")}:${String(minute%60).padStart(2,"0")}`;
-      if (!occupied.has(time) && (!isToday || minute > nowMinutes)) slots.push(time);
+    const occupiedByDate = new Map();
+    for (const row of booked.rows) {
+      if (!occupiedByDate.has(row.date)) occupiedByDate.set(row.date, new Set());
+      occupiedByDate.get(row.date).add(row.time);
     }
-    res.json({ business: publicBusiness(business), date, slots });
+
+    const days = [];
+    for (let cursor = new Date(start); cursor < end; cursor.setUTCDate(cursor.getUTCDate() + 1)) {
+      const key = cursor.toISOString().slice(0,10);
+      const weekday = ["sunday","monday","tuesday","wednesday","thursday","friday","saturday"][cursor.getUTCDay()];
+      const hours = business.opening_hours?.[weekday];
+      const slots = [];
+      if (hours?.open && hours?.close) {
+        const [openH,openM]=String(hours.open).split(":").map(Number);
+        const [closeH,closeM]=String(hours.close).split(":").map(Number);
+        const duration=Math.max(10,Math.min(240,Number(hours.slotMinutes)||30));
+        const first=openH*60+openM, last=closeH*60+closeM;
+        const occupied=occupiedByDate.get(key)||new Set();
+        for(let minute=first;minute+duration<=last;minute+=duration){
+          const time=`${String(Math.floor(minute/60)).padStart(2,"0")}:${String(minute%60).padStart(2,"0")}`;
+          if(!occupied.has(time)) slots.push(time);
+        }
+      }
+      days.push({ date:key, slots });
+    }
+    res.json({ business: publicBusiness(business), ...(date ? { date, slots: days[0]?.slots || [] } : { month, days }) });
   } catch (error) {
     console.error("NELA availability error:", error);
     res.status(500).json({ error: "AVAILABILITY_LOOKUP_FAILED" });
