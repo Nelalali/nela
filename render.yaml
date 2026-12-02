@@ -11,3 +11,9 @@ services:
         sync: false
       - key: FRONTEND_URL
         value: https://nela-frontend1.onrender.com
+      - key: DATABASE_URL
+        sync: false
+      - key: BUSINESS_JWT_SECRET
+        generateValue: true
+      - key: NELA_ADMIN_API_KEY
+        sync: false
