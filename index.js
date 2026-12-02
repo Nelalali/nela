@@ -171,9 +171,18 @@ app.post("/chat", async (req, res) => {
         );
         activeBusinesses = directoryResult.rows;
       } else {
-        const words = [...new Set(message.toLocaleLowerCase("el-GR").match(/[\\p{L}\\p{N}]{3,}/gu) || [])].slice(0, 8);
-        if (words.length) {
-          const patterns = words.map((word) => `%${word}%`);
+        const words = [...new Set(message.toLocaleLowerCase("el-GR").match(/[\\p{L}\\p{N}]{3,}/gu) || [])];
+        const synonyms = [];
+        if (/κουρεί|barber|κούρεμ/i.test(message)) synonyms.push("Barbershop", "Barber", "Κούρεμα");
+        if (/κομμωτ|hair/i.test(message)) synonyms.push("Hair Salon", "Κομμωτήριο");
+        if (/λογιστ|account/i.test(message)) synonyms.push("Accountant", "Λογιστήριο", "Λογιστικές");
+        if (/οδοντ|dent/i.test(message)) synonyms.push("Dentist", "Οδοντίατρος");
+        if (/παιδίατρ|pediatric/i.test(message)) synonyms.push("Pediatrician", "Παιδίατρος");
+        if (/κτηνίατρ|vet/i.test(message)) synonyms.push("Veterinarian", "Veterinary Clinic");
+        if (/νύχ|νυχ|nail/i.test(message)) synonyms.push("Nail Salon", "Nail Studio");
+        const searchTerms = [...new Set([...words, ...synonyms])].slice(0, 20);
+        if (searchTerms.length) {
+          const patterns = searchTerms.map((word) => `%${word}%`);
           const directoryResult = await pool.query(
             `SELECT public_code,business_name,category,address,area,city,services,opening_hours
              FROM businesses WHERE status='active' AND (
