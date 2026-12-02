@@ -1,6 +1,8 @@
 import express from "express";
 import cors from "cors";
 import pg from "pg";
+import helmet from "helmet";
+import { initializeBusinessAuthSchema, mountBusinessAuthRoutes } from "./businessAuth.js";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -11,6 +13,7 @@ const allowedOrigins = (process.env.FRONTEND_URL || "https://nela-frontend1.onre
   .map((value) => value.trim())
   .filter(Boolean);
 
+app.use(helmet());
 app.use(cors({
   origin(origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
@@ -374,6 +377,7 @@ async function initializeDatabase() {
       ON nela_availability_blocks(business_id, starts_at);
 
   `);
+  await initializeBusinessAuthSchema(pool);
   databaseReady = true;
   console.log("NELA PostgreSQL schema initialized.");
 }
@@ -388,6 +392,8 @@ function requireDatabase(req, res, next) {
 function cleanString(value, max = 500) {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
+
+mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanString });
 
 
 
