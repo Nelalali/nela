@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import pg from "pg";
 import helmet from "helmet";
+import { rateLimit } from "express-rate-limit";
 import { initializeBusinessAuthSchema, mountBusinessAuthRoutes } from "./businessAuth.js";
 import { initializePlatformSchema, mountPlatformRoutes } from "./platformRoutes.js";
 
@@ -22,6 +23,14 @@ app.use(cors({
   },
 }));
 app.use(express.json({ limit: "1mb" }));
+const apiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: "draft-8", legacyHeaders: false });
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 12, standardHeaders: "draft-8", legacyHeaders: false });
+app.use("/api", apiLimiter);
+app.use("/api/auth", authLimiter);
+app.use("/api/customers/login", authLimiter);
+app.use("/api/customers/register", authLimiter);
+app.use("/api/businesses/login", authLimiter);
+app.use("/chat", rateLimit({ windowMs: 60 * 1000, limit: 30, standardHeaders: "draft-8", legacyHeaders: false }));
 
 app.get("/", (_req, res) => res.json({ service: "NELA AI", status: "online" }));
 app.get("/health", async (_req, res) => {
