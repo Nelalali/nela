@@ -631,6 +631,8 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
       return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
     }
     const businessId = businessResult.rows[0].id;
+    // Serialize all business booking writes before checking quota and availability.
+    await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [businessId]);
     const offeredServices = Array.isArray(businessResult.rows[0].services) ? businessResult.rows[0].services : [];
     const selectedService = offeredServices.find(item =>
       String(typeof item === "string" ? item : item?.name || "").trim().toLowerCase() === serviceName.toLowerCase()
@@ -689,9 +691,6 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
         // Legacy business profiles may not yet have a staff directory; do not reject their historical free-text staff names.
       }
     }
-
-    // Serialize competing booking attempts for this business to prevent race-condition double bookings.
-    await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [businessId]);
 
     const overlap = await client.query(
       `SELECT id FROM nela_bookings
