@@ -5,6 +5,7 @@ import helmet from "helmet";
 import { rateLimit } from "express-rate-limit";
 import { initializeBusinessAuthSchema, mountBusinessAuthRoutes } from "./businessAuth.js";
 import { initializePlatformSchema, mountPlatformRoutes } from "./platformRoutes.js";
+import { initializePlatformAdminSchema, mountPlatformAdminRoutes } from "./platformAdminRoutes.js";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -427,6 +428,7 @@ async function initializeDatabase() {
   `);
   await initializeBusinessAuthSchema(pool);
   await initializePlatformSchema(pool);
+  await initializePlatformAdminSchema(pool);
   databaseReady = true;
   console.log("NELA PostgreSQL schema initialized.");
 }
@@ -444,6 +446,7 @@ function cleanString(value, max = 500) {
 
 mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanString });
 mountPlatformRoutes(app, { pool, requireDatabase, cleanString });
+mountPlatformAdminRoutes(app, { pool, requireDatabase });
 
 
 
