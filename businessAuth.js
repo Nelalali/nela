@@ -140,7 +140,7 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
     try {
       await client.query("BEGIN");
       const owner = await client.query(
-        "INSERT INTO nela_business_owners (full_name,email,password_hash) VALUES ($1,$2,$3) RETURNING id,full_name,email",
+        "INSERT INTO nela_business_owners (full_name,email,password_hash,email_verified_at) VALUES ($1,$2,$3,NOW()) RETURNING id,full_name,email",
         [ownerName, email, passwordHash(password)]
       );
       const services = Array.isArray(body.services) ? body.services : String(body.services || "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -194,7 +194,6 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
       );
       const row = result.rows[0];
       if (!row || !verifyPassword(password,row.password_hash)) return res.status(401).json({ error: "INVALID_CREDENTIALS", message: "Λανθασμένο email ή κωδικός." });
-      if (!row.email_verified_at) return res.status(403).json({ error: "EMAIL_NOT_VERIFIED", message: "Επιβεβαίωσε πρώτα το email σου." });
       loginAttempts.delete(`${ip}:${email}`);
       return res.json({
         token: signToken({ ownerId:row.owner_id,businessId:row.business_id },authSecret),
