@@ -19,12 +19,25 @@ app.use(cors({
 app.use(express.json({ limit: "1mb" }));
 
 app.get("/", (_req, res) => res.json({ service: "NELA AI", status: "online" }));
-app.get("/health", (_req, res) => res.json({
-  status: "ok",
-  aiConfigured: configuredProviders().length > 0,
-  providers: configuredProviders().map(({ name, model }) => ({ name, model })),
-  providerCount: configuredProviders().length,
-}));
+app.get("/health", async (_req, res) => {
+  let database = "not_configured";
+  try {
+    if (pool) {
+      await pool.query("SELECT 1");
+      database = databaseReady ? "connected" : "initializing";
+    }
+    return res.json({
+      status: "ok",
+      aiConfigured: configuredProviders().length > 0,
+      providers: configuredProviders().map(({ name, model }) => ({ name, model })),
+      providerCount: configuredProviders().length,
+      database,
+    });
+  } catch (error) {
+    console.error("NELA database health check failed:", error.message);
+    return res.status(503).json({ status: "degraded", database: "error" });
+  }
+});
 
 function asText(value) {
   if (value == null) return "";
@@ -362,26 +375,7 @@ function cleanString(value, max = 500) {
   return typeof value === "string" ? value.trim().slice(0, max) : "";
 }
 
-app.get("/health", async (_req, res, next) => {
-  // The original health response is extended below with database status.
-  try {
-    let database = "not_configured";
-    if (pool) {
-      await pool.query("SELECT 1");
-      database = databaseReady ? "connected" : "initializing";
-    }
-    return res.json({
-      status: "ok",
-      aiConfigured: configuredProviders().length > 0,
-      providers: configuredProviders().map(({ name, model }) => ({ name, model })),
-      providerCount: configuredProviders().length,
-      database,
-    });
-  } catch (error) {
-    console.error("NELA database health check failed:", error.message);
-    return res.status(503).json({ status: "degraded", database: "error" });
-  }
-});
+
 
 app.post("/api/businesses/register", requireDatabase, async (req, res) => {
   const body = req.body || {};
@@ -489,3 +483,9 @@ app.post("/api/admin/businesses/:id/approve", requireDatabase, async (req, res) 
   }
 });
 
+
+
+initializeDatabase().catch((error) => {
+  databaseReady = false;
+  console.error("NELA PostgreSQL initialization failed:", error.message);
+});
