@@ -1,5 +1,6 @@
 import express from "express";
 import cors from "cors";
+import pg from "pg";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -277,7 +278,6 @@ app.listen(PORT, () => {
 // -----------------------------------------------------------------------------
 // PostgreSQL foundation: persistent businesses, customers, services and bookings
 // -----------------------------------------------------------------------------
-import pg from "pg";
 const { Pool } = pg;
 const pool = process.env.DATABASE_URL
   ? new Pool({
