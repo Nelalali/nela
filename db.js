@@ -1,4 +1,5 @@
 import pg from "pg";
+import { randomUUID } from "node:crypto";
 
 const { Pool } = pg;
 const connectionString = process.env.DATABASE_URL;
@@ -101,9 +102,9 @@ export async function initializeDatabase() {
   for (const item of seeds) {
     const existing = await pool.query("SELECT id FROM businesses WHERE public_code = $1", [item.code]);
     if (existing.rowCount) continue;
-    const id = crypto.randomUUID();
+    const id = randomUUID();
     // Seed-only accounts cannot log in; a real owner account must be linked by an administrator.
-    const unusableHash = await (await import("bcryptjs")).default.hash(crypto.randomUUID(), 12);
+    const unusableHash = await (await import("bcryptjs")).default.hash(randomUUID(), 12);
     await pool.query(
       `INSERT INTO businesses
        (id, public_code, business_name, owner_name, email, password_hash, category, area, city, services, status)
