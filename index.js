@@ -2,7 +2,9 @@ import express from "express";
 import cors from "cors";
 import pg from "pg";
 import helmet from "helmet";
+import { rateLimit } from "express-rate-limit";
 import { initializeBusinessAuthSchema, mountBusinessAuthRoutes } from "./businessAuth.js";
+import { initializePlatformSchema, mountPlatformRoutes } from "./platformRoutes.js";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -21,6 +23,14 @@ app.use(cors({
   },
 }));
 app.use(express.json({ limit: "1mb" }));
+const apiLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 300, standardHeaders: "draft-8", legacyHeaders: false });
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 12, standardHeaders: "draft-8", legacyHeaders: false });
+app.use("/api", apiLimiter);
+app.use("/api/auth", authLimiter);
+app.use("/api/customers/login", authLimiter);
+app.use("/api/customers/register", authLimiter);
+app.use("/api/businesses/login", authLimiter);
+app.use("/chat", rateLimit({ windowMs: 60 * 1000, limit: 30, standardHeaders: "draft-8", legacyHeaders: false }));
 
 app.get("/", (_req, res) => res.json({ service: "NELA AI", status: "online" }));
 app.get("/health", async (_req, res) => {
@@ -217,6 +227,44 @@ app.post("/chat", async (req, res) => {
     { role: "user", parts: [{ text: message }] },
   ];
 
+  const businessCode = cleanString(req.body?.business?.publicCode || req.body?.business?.code || req.body?.booking?.businessCode,4);
+  let aiUsageBusinessId = null;
+  if (/^\\d{4}$/.test(businessCode)) {
+    const businessRow = await pool.query("SELECT id FROM nela_businesses WHERE public_code=$1 AND status='active'",[businessCode]);
+    if (businessRow.rowCount) {
+      aiUsageBusinessId = businessRow.rows[0].id;
+      const sub = await pool.query(
+        "SELECT p.limits,p.features,s.status,s.current_period_start,s.current_period_end FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id WHERE s.business_id=$1",
+        [aiUsageBusinessId]
+      );
+      if (!sub.rowCount || !["trialing","active"].includes(sub.rows[0].status) ||
+          (sub.rows[0].current_period_end && new Date(sub.rows[0].current_period_end)<new Date())) {
+        return res.status(403).json({error:"SUBSCRIPTION_INACTIVE"});
+      }
+      if (sub.rows[0].features?.aiReceptionist === false) return res.status(403).json({error:"FEATURE_NOT_INCLUDED",feature:"aiReceptionist"});
+      const max = Number(sub.rows[0].limits?.monthlyAiMessages ?? 300);
+      const usageClient = await pool.connect();
+      try {
+        await usageClient.query("BEGIN");
+        await usageClient.query("SELECT pg_advisory_xact_lock($1::bigint)",[aiUsageBusinessId]);
+        const used = await usageClient.query(
+          "SELECT COALESCE(SUM(quantity),0)::int AS count FROM nela_usage_events WHERE business_id=$1 AND event_type='ai_message' AND created_at>=COALESCE($2::timestamptz,date_trunc('month',NOW()))",
+          [aiUsageBusinessId,sub.rows[0].current_period_start]
+        );
+        if (used.rows[0].count >= max) {
+          await usageClient.query("ROLLBACK");
+          return res.status(403).json({error:"PLAN_LIMIT_REACHED",limit:"monthlyAiMessages",max});
+        }
+        await usageClient.query("INSERT INTO nela_usage_events(business_id,event_type,quantity) VALUES($1,'ai_message',1)",[aiUsageBusinessId]);
+        await usageClient.query("COMMIT");
+      } catch (usageError) {
+        await usageClient.query("ROLLBACK").catch(()=>{});
+        console.error("NELA AI usage reservation failed:",usageError.message);
+        return res.status(503).json({error:"USAGE_CHECK_UNAVAILABLE"});
+      } finally { usageClient.release(); }
+    }
+  }
+
   try {
     const result = await generateWithFallback({
       systemInstruction,
@@ -378,6 +426,7 @@ async function initializeDatabase() {
 
   `);
   await initializeBusinessAuthSchema(pool);
+  await initializePlatformSchema(pool);
   databaseReady = true;
   console.log("NELA PostgreSQL schema initialized.");
 }
@@ -394,6 +443,7 @@ function cleanString(value, max = 500) {
 }
 
 mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanString });
+mountPlatformRoutes(app, { pool, requireDatabase, cleanString });
 
 
 
@@ -444,7 +494,7 @@ app.get("/api/businesses/search", requireDatabase, async (req, res) => {
   const area = cleanString(req.query.area, 120);
   try {
     const result = await pool.query(
-      `SELECT public_code, display_name, category, address, area, city, phone, email,
+      `SELECT id, public_code, display_name, category, address, area, city, phone, email,
               website, description, services, opening_hours
        FROM nela_businesses
        WHERE status = 'active'
@@ -591,9 +641,66 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
       return res.status(404).json({ error: "BUSINESS_NOT_FOUND" });
     }
     const businessId = businessResult.rows[0].id;
-
-    // Serialize competing booking attempts for this business to prevent race-condition double bookings.
+    // Serialize all business booking writes before checking quota and availability.
     await client.query("SELECT pg_advisory_xact_lock($1::bigint)", [businessId]);
+    const offeredServices = Array.isArray(businessResult.rows[0].services) ? businessResult.rows[0].services : [];
+    const selectedService = offeredServices.find(item =>
+      String(typeof item === "string" ? item : item?.name || "").trim().toLowerCase() === serviceName.toLowerCase()
+    );
+    if (offeredServices.length && !selectedService) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({error:"SERVICE_NOT_OFFERED",message:"Η υπηρεσία δεν υπάρχει στον κατάλογο της επιχείρησης."});
+    }
+    const expectedDuration = Math.max(5,Number(typeof selectedService === "object" ? selectedService.duration : 30) || 30);
+    const requestedDuration = (Date.parse(endsAt)-Date.parse(startsAt))/60000;
+    if (selectedService && Math.abs(requestedDuration-expectedDuration)>1) {
+      await client.query("ROLLBACK");
+      return res.status(400).json({error:"INVALID_SERVICE_DURATION",message:"Η διάρκεια της κράτησης δεν συμφωνεί με την υπηρεσία."});
+    }
+    const activeStaff = await client.query("SELECT COUNT(*)::int AS count FROM nela_business_staff WHERE business_id=$1 AND active=TRUE",[businessId]);
+    if (employeeName && activeStaff.rows[0].count) {
+      const assigned = await client.query("SELECT id FROM nela_business_staff WHERE business_id=$1 AND full_name=$2 AND active=TRUE",[businessId,employeeName]);
+      if (!assigned.rowCount) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({error:"EMPLOYEE_NOT_FOUND"});
+      }
+    }
+
+    const subscription = await client.query(
+      `SELECT s.status,s.current_period_start,s.current_period_end,p.limits,p.features
+       FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id
+       WHERE s.business_id=$1 FOR SHARE`, [businessId]
+    );
+    if (!subscription.rowCount || !["trialing","active"].includes(subscription.rows[0].status) ||
+        (subscription.rows[0].current_period_end && new Date(subscription.rows[0].current_period_end) < new Date())) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error:"SUBSCRIPTION_INACTIVE", message:"Η συνδρομή της επιχείρησης δεν είναι ενεργή." });
+    }
+    if (subscription.rows[0].features?.onlineBooking === false) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({error:"FEATURE_NOT_INCLUDED",feature:"onlineBooking"});
+    }
+    const bookingLimit = Number(subscription.rows[0].limits?.monthlyBookings ?? 100);
+    const usedBookings = await client.query(
+      `SELECT COUNT(*)::int AS count FROM nela_bookings
+       WHERE business_id=$1 AND created_at>=COALESCE($2::timestamptz,date_trunc('month',NOW()))
+         AND status<>'cancelled'`,
+      [businessId,subscription.rows[0].current_period_start]
+    );
+    if (usedBookings.rows[0].count >= bookingLimit) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({ error:"PLAN_LIMIT_REACHED",limit:"monthlyBookings",max:bookingLimit });
+    }
+    if (employeeName) {
+      const staff = await client.query(
+        "SELECT id FROM nela_business_staff WHERE business_id=$1 AND full_name=$2 AND active=TRUE",
+        [businessId,employeeName]
+      );
+      if (!staff.rowCount) {
+        const services = businessResult.rows[0].services || [];
+        // Legacy business profiles may not yet have a staff directory; do not reject their historical free-text staff names.
+      }
+    }
 
     const overlap = await client.query(
       `SELECT id FROM nela_bookings
@@ -644,6 +751,10 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
                  starts_at, ends_at, status, created_at`,
       [businessId, customerId, customerName, customerEmail || null, customerPhone || null,
        serviceName, employeeName || null, startsAt, endsAt, cleanString(body.notes,1000) || null]
+    );
+    await client.query(
+      "INSERT INTO nela_usage_events(business_id,event_type,quantity) VALUES($1,'booking',1)",
+      [businessId]
     );
     await client.query("COMMIT");
     return res.status(201).json({
