@@ -655,7 +655,7 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
     }
 
     const subscription = await client.query(
-      `SELECT s.status,s.current_period_start,s.current_period_end,p.limits
+      `SELECT s.status,s.current_period_start,s.current_period_end,p.limits,p.features
        FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id
        WHERE s.business_id=$1 FOR SHARE`, [businessId]
     );
