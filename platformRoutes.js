@@ -199,5 +199,21 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     const usage=await pool.query("SELECT event_type,SUM(quantity)::int AS count FROM nela_usage_events WHERE business_id=$1 AND created_at>=COALESCE($2::timestamptz,date_trunc('month',NOW())) GROUP BY event_type",[business,q.rows[0].current_period_start]);
     return res.json({subscription:q.rows[0],usage:Object.fromEntries(usage.rows.map(x=>[x.event_type,x.count]))});
   });
+  app.get("/api/customer/bookings",requireDatabase,customerAuth,async(req,res)=>{
+    const q=await pool.query(
+      `SELECT b.id,b.business_id,bs.public_code,bs.display_name AS business_name,b.customer_name,b.service_name,b.employee_name,b.starts_at,b.ends_at,b.status,b.created_at
+       FROM nela_bookings b JOIN nela_businesses bs ON bs.id=b.business_id
+       WHERE b.customer_id=$1 ORDER BY b.starts_at DESC LIMIT 200`,[req.customer.id]);
+    return res.json({bookings:q.rows});
+  });
+  app.patch("/api/customer/bookings/:id/cancel",requireDatabase,customerAuth,async(req,res)=>{
+    const id=Number(req.params.id);
+    if(!Number.isSafeInteger(id)||id<1)return res.status(400).json({error:"INVALID_BOOKING_ID"});
+    const q=await pool.query(
+      "UPDATE nela_bookings SET status='cancelled',updated_at=NOW() WHERE id=$1 AND customer_id=$2 AND status IN ('pending','confirmed') AND starts_at>NOW() RETURNING id,status",
+      [id,req.customer.id]);
+    if(!q.rowCount)return res.status(404).json({error:"CANCELLABLE_BOOKING_NOT_FOUND"});
+    return res.json({booking:q.rows[0]});
+  });
   app.get("/api/customer/me",requireDatabase,customerAuth,(req,res)=>res.json({customer:req.customer}));
 }
