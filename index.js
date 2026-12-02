@@ -227,6 +227,30 @@ app.post("/chat", async (req, res) => {
     { role: "user", parts: [{ text: message }] },
   ];
 
+  const businessCode = cleanString(req.body?.business?.publicCode || req.body?.business?.code || req.body?.booking?.businessCode,4);
+  let aiUsageBusinessId = null;
+  if (/^\\d{4}$/.test(businessCode)) {
+    const businessRow = await pool.query("SELECT id FROM nela_businesses WHERE public_code=$1 AND status='active'",[businessCode]);
+    if (businessRow.rowCount) {
+      aiUsageBusinessId = businessRow.rows[0].id;
+      const sub = await pool.query(
+        "SELECT p.limits,p.features,s.status,s.current_period_start,s.current_period_end FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id WHERE s.business_id=$1",
+        [aiUsageBusinessId]
+      );
+      if (!sub.rowCount || !["trialing","active"].includes(sub.rows[0].status) ||
+          (sub.rows[0].current_period_end && new Date(sub.rows[0].current_period_end)<new Date())) {
+        return res.status(403).json({error:"SUBSCRIPTION_INACTIVE"});
+      }
+      if (sub.rows[0].features?.aiReceptionist === false) return res.status(403).json({error:"FEATURE_NOT_INCLUDED",feature:"aiReceptionist"});
+      const max = Number(sub.rows[0].limits?.monthlyAiMessages ?? 300);
+      const used = await pool.query(
+        "SELECT COALESCE(SUM(quantity),0)::int AS count FROM nela_usage_events WHERE business_id=$1 AND event_type='ai_message' AND created_at>=COALESCE($2::timestamptz,date_trunc('month',NOW()))",
+        [aiUsageBusinessId,sub.rows[0].current_period_start]
+      );
+      if (used.rows[0].count >= max) return res.status(403).json({error:"PLAN_LIMIT_REACHED",limit:"monthlyAiMessages",max});
+    }
+  }
+
   try {
     const result = await generateWithFallback({
       systemInstruction,
@@ -234,28 +258,10 @@ app.post("/chat", async (req, res) => {
       temperature: 0.65,
       maxOutputTokens: 900,
     });
-    const businessCode = cleanString(req.body?.business?.publicCode || req.body?.business?.code || req.body?.booking?.businessCode,4);
-    if (/^\\d{4}$/.test(businessCode)) {
-      const businessRow = await pool.query("SELECT id FROM nela_businesses WHERE public_code=$1 AND status='active'",[businessCode]);
-      if (businessRow.rowCount) {
-        const businessId = businessRow.rows[0].id;
-        const sub = await pool.query(
-          "SELECT p.limits,s.status,s.current_period_start,s.current_period_end FROM nela_business_subscriptions s JOIN nela_subscription_plans p ON p.id=s.plan_id WHERE s.business_id=$1",
-          [businessId]
-        );
-        if (!sub.rowCount || !["trialing","active"].includes(sub.rows[0].status) ||
-            (sub.rows[0].current_period_end && new Date(sub.rows[0].current_period_end)<new Date())) {
-          return res.status(403).json({error:"SUBSCRIPTION_INACTIVE"});
-        }
-        const max = Number(sub.rows[0].limits?.monthlyAiMessages ?? 300);
-        const used = await pool.query(
-          "SELECT COALESCE(SUM(quantity),0)::int AS count FROM nela_usage_events WHERE business_id=$1 AND event_type='ai_message' AND created_at>=COALESCE($2::timestamptz,date_trunc('month',NOW()))",
-          [businessId,sub.rows[0].current_period_start]
-        );
-        if (used.rows[0].count >= max) return res.status(403).json({error:"PLAN_LIMIT_REACHED",limit:"monthlyAiMessages",max});
-        await pool.query("INSERT INTO nela_usage_events(business_id,event_type,quantity) VALUES($1,'ai_message',1)",[businessId]);
-      }
-    }
+    if (aiUsageBusinessId) await pool.query(
+      "INSERT INTO nela_usage_events(business_id,event_type,quantity) VALUES($1,'ai_message',1)",
+      [aiUsageBusinessId]
+    );
     return res.json({ answer: result.answer, provider: result.provider });
   } catch (error) {
     console.error("NELA AI fallback chain failed:", error?.message || error);
@@ -657,6 +663,10 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
         (subscription.rows[0].current_period_end && new Date(subscription.rows[0].current_period_end) < new Date())) {
       await client.query("ROLLBACK");
       return res.status(403).json({ error:"SUBSCRIPTION_INACTIVE", message:"Η συνδρομή της επιχείρησης δεν είναι ενεργή." });
+    }
+    if (subscription.rows[0].features?.onlineBooking === false) {
+      await client.query("ROLLBACK");
+      return res.status(403).json({error:"FEATURE_NOT_INCLUDED",feature:"onlineBooking"});
     }
     const bookingLimit = Number(subscription.rows[0].limits?.monthlyBookings ?? 100);
     const usedBookings = await client.query(
