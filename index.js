@@ -8,6 +8,8 @@ import { initializePlatformSchema, mountPlatformRoutes } from "./platformRoutes.
 import { initializePlatformAdminSchema, mountPlatformAdminRoutes } from "./platformAdminRoutes.js";
 
 const app = express();
+// Render runs the service behind one trusted reverse proxy.
+app.set("trust proxy", 1);
 const PORT = process.env.PORT || 3001;
 const MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
