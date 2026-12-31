@@ -56,6 +56,21 @@ app.get("/health", async (_req, res) => {
   }
 });
 
+function normalizeSearchTerm(value) {
+  let text = String(value || "").trim().toLocaleLowerCase("el");
+  // Convert common Greeklish spellings to Greek before searching (e.g. koyrema/kourema -> κουρεμα).
+  const digraphs = [
+    [/oy/g, "ου"], [/ou/g, "ου"], [/th/g, "θ"], [/ps/g, "ψ"],
+    [/ks/g, "ξ"], [/ch/g, "χ"], [/tz/g, "τζ"], [/ts/g, "τσ"],
+    [/mp/g, "μπ"], [/nt/g, "ντ"], [/gk/g, "γκ"],
+    [/ai/g, "αι"], [/ei/g, "ει"], [/oi/g, "οι"], [/y/g, "ι"],
+  ];
+  for (const [pattern, replacement] of digraphs) text = text.replace(pattern, replacement);
+  const letters = { a:"α", b:"β", c:"κ", d:"δ", e:"ε", f:"φ", g:"γ", h:"η", i:"ι", j:"τζ", k:"κ", l:"λ", m:"μ", n:"ν", o:"ο", p:"π", q:"κ", r:"ρ", s:"σ", t:"τ", u:"υ", v:"β", w:"ω", x:"χ", z:"ζ" };
+  text = text.replace(/[a-z]/g, (letter) => letters[letter] || letter);
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ς/g, "σ");
+}
+
 function asText(value) {
   if (value == null) return "";
   if (typeof value === "string") return value;
@@ -520,7 +535,7 @@ app.post("/api/businesses/register", requireDatabase, async (req, res) => {
 });
 
 app.get("/api/businesses/search", requireDatabase, async (req, res) => {
-  const q = cleanString(req.query.q, 120);
+  const q = normalizeSearchTerm(cleanString(req.query.q, 120));
   const category = cleanString(req.query.category, 100);
   const city = cleanString(req.query.city, 120);
   const area = cleanString(req.query.area, 120);
@@ -545,7 +560,13 @@ app.get("/api/businesses/search", requireDatabase, async (req, res) => {
                    WHEN jsonb_typeof(service_item.value) = 'object' THEN COALESCE(service_item.value->>'name', '')
                    ELSE trim(both '"' from service_item.value::text)
                  END
-               ) ILIKE '%' || $1 || '%'
+               ) IS NOT NULL
+               AND translate(lower(
+                 CASE
+                   WHEN jsonb_typeof(service_item.value) = 'object' THEN COALESCE(service_item.value->>'name', '')
+                   ELSE trim(both '"' from service_item.value::text)
+                 END
+               ), 'άέήίόύώϊϋΐΰς', 'αεηιουωιυιυσ') LIKE '%' || $1 || '%'
            )
          )
          AND ($2 = '' OR category ILIKE $2)
