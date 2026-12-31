@@ -65,6 +65,17 @@ export async function initializeBusinessAuthSchema(pool) {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    ALTER TABLE nela_businesses ADD COLUMN IF NOT EXISTS tax_id VARCHAR(9);
+    CREATE UNIQUE INDEX IF NOT EXISTS nela_businesses_tax_id_unique_idx
+      ON nela_businesses(tax_id) WHERE tax_id IS NOT NULL;
+    CREATE TABLE IF NOT EXISTS nela_business_staff (
+      id BIGSERIAL PRIMARY KEY,
+      business_id BIGINT NOT NULL REFERENCES nela_businesses(id) ON DELETE CASCADE,
+      full_name VARCHAR(180) NOT NULL,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (business_id, full_name)
+    );
     ALTER TABLE nela_businesses ADD COLUMN IF NOT EXISTS owner_id BIGINT
       REFERENCES nela_business_owners(id) ON DELETE SET NULL;
     CREATE INDEX IF NOT EXISTS nela_businesses_owner_id_idx ON nela_businesses(owner_id);
@@ -136,6 +147,18 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
     const password = typeof body.password === "string" ? body.password : "";
     const displayName = cleanString(body.businessName || body.displayName, 180);
     const category = cleanString(body.category, 100);
+    const taxId = String(body.taxId || "").replace(/\D/g, "");
+    const isValidGreekTaxId = (value) => {
+      if (!/^\d{9}$/.test(value) || /^0+$/.test(value)) return false;
+      let sum = 0;
+      for (let i = 0; i < 8; i++) sum += Number(value[i]) * (2 ** (8 - i));
+      return (sum % 11) % 10 === Number(value[8]);
+    };
+    const staffNames = [...new Set((Array.isArray(body.staffNames) ? body.staffNames : [])
+      .map((name) => cleanString(name, 180)).filter(Boolean))].slice(0, 100);
+    if (!isValidGreekTaxId(taxId)) {
+      return res.status(400).json({ error: "INVALID_TAX_ID", message: "Το ΑΦΜ δεν είναι έγκυρο. Έλεγξε τα 9 ψηφία." });
+    }
     if (!ownerName || !displayName || !category || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 10) {
       return res.status(400).json({ error: "INVALID_REGISTRATION", message: "Συμπλήρωσε τα υποχρεωτικά πεδία και βάλε κωδικό τουλάχιστον 10 χαρακτήρων." });
     }
@@ -149,16 +172,22 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
       const services = Array.isArray(body.services) ? body.services : String(body.services || "").split(",").map((x) => x.trim()).filter(Boolean);
       const business = await client.query(
         `INSERT INTO nela_businesses
-          (public_code,owner_id,display_name,category,address,area,city,postal_code,phone,email,website,description,services,opening_hours,employee_count,status)
-         VALUES (LPAD(nextval('nela_business_code_seq')::text,4,'0'),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::jsonb,$13::jsonb,$14,'pending_review')
+          (public_code,owner_id,display_name,category,tax_id,address,area,city,postal_code,phone,email,website,description,services,opening_hours,employee_count,status)
+         VALUES (LPAD(nextval('nela_business_code_seq')::text,4,'0'),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15,'pending_review')
          RETURNING id,public_code,display_name,category,status`,
-        [owner.rows[0].id,displayName,category,cleanString(body.address,240)||null,cleanString(body.area,120)||null,
+        [owner.rows[0].id,displayName,category,taxId,cleanString(body.address,240)||null,cleanString(body.area,120)||null,
           cleanString(body.city,120)||null,cleanString(body.postalCode,20)||null,cleanString(body.phone,40)||null,
           email,cleanString(body.website,500)||null,cleanString(body.description,4000)||null,
           JSON.stringify(services.map((item)=>typeof item==="string"?{name:item}:item)),
           JSON.stringify(body.openingHours && typeof body.openingHours==="object"?body.openingHours:{}),
           Number.isInteger(Number(body.employeeCount)) && Number(body.employeeCount)>0 ? Number(body.employeeCount) : null]
       );
+      for (const fullName of staffNames) {
+        await client.query(
+          "INSERT INTO nela_business_staff (business_id,full_name,active) VALUES ($1,$2,TRUE) ON CONFLICT (business_id,full_name) DO NOTHING",
+          [business.rows[0].id, fullName]
+        );
+      }
       const plan = await client.query("SELECT id,trial_days FROM nela_subscription_plans WHERE code='starter' AND active=TRUE");
       if (plan.rowCount) await client.query(
         `INSERT INTO nela_business_subscriptions (business_id,plan_id,status,trial_started_at,trial_ends_at,current_period_start,current_period_end)
@@ -176,7 +205,10 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
       });
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
-      if (error.code === "23505") return res.status(409).json({ error: "EMAIL_ALREADY_REGISTERED", message: "Υπάρχει ήδη λογαριασμός με αυτό το email." });
+      if (error.code === "23505") {
+        if (String(error.constraint || "").includes("tax_id")) return res.status(409).json({ error: "TAX_ID_ALREADY_REGISTERED", message: "Το ΑΦΜ χρησιμοποιείται ήδη σε άλλη επιχείρηση." });
+        return res.status(409).json({ error: "EMAIL_ALREADY_REGISTERED", message: "Υπάρχει ήδη λογαριασμός με αυτό το email." });
+      }
       console.error("NELA business account registration failed:", error.message);
       return res.status(500).json({ error: "BUSINESS_REGISTRATION_FAILED" });
     } finally { client.release(); }
