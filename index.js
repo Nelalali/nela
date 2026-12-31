@@ -484,7 +484,11 @@ app.post("/api/businesses/register", requireDatabase, async (req, res) => {
     return res.status(400).json({ error: "INVALID_BUSINESS_DETAILS", message: "Χρειάζονται επωνυμία, κατηγορία και έγκυρο email." });
   }
 
-  const services = Array.isArray(body.services) ? body.services.slice(0, 100) : [];
+  const services = Array.isArray(body.services)
+    ? body.services.slice(0, 100)
+    : typeof body.services === "string"
+      ? body.services.split(",").map(name => ({ name: name.trim(), active: true })).filter(service => service.name).slice(0, 100)
+      : [];
   const openingHours = body.openingHours && typeof body.openingHours === "object" && !Array.isArray(body.openingHours)
     ? body.openingHours : {};
   const employeeCount = Number.isInteger(Number(body.employeeCount)) && Number(body.employeeCount) > 0
