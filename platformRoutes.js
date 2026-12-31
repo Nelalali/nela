@@ -168,7 +168,9 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
     const id=Number(req.params.id),status=cleanString(req.body?.status,24);
     if(!Number.isSafeInteger(id)||id<1||!["confirmed","cancelled","completed","no_show"].includes(status))return res.status(400).json({error:"INVALID_BOOKING_STATUS"});
     const q=await pool.query("UPDATE nela_bookings SET status=$3,updated_at=NOW() WHERE id=$1 AND business_id=$2 AND status IN ('pending','confirmed') RETURNING id,status,starts_at,ends_at",[id,req.owner.business.id,status]);
-    if(!q.rowCount)return res.status(404).json({error:"BOOKING_NOT_FOUND"});return res.json({booking:q.rows[0]});
+    if(!q.rowCount)return res.status(404).json({error:"BOOKING_NOT_FOUND"});
+    if(status==="cancelled")enqueueBookingNotifications(pool,q.rows[0].id,"cancelled").catch(error=>console.error("NELA cancellation notification enqueue failed:",error.message));
+    return res.json({booking:q.rows[0]});
   });
   app.get("/api/owner/availability-blocks",requireDatabase,ownerAuth,async(req,res)=>{
     const q=await pool.query("SELECT id,employee_name,starts_at,ends_at,reason,created_at FROM nela_availability_blocks WHERE business_id=$1 ORDER BY starts_at LIMIT 1000",[req.owner.business.id]);return res.json({blocks:q.rows});
@@ -241,6 +243,7 @@ export function mountPlatformRoutes(app,{pool,requireDatabase,cleanString}){
       "UPDATE nela_bookings SET status='cancelled',updated_at=NOW() WHERE id=$1 AND customer_id=$2 AND status IN ('pending','confirmed') AND starts_at>NOW() RETURNING id,status",
       [id,req.customer.id]);
     if(!q.rowCount)return res.status(404).json({error:"CANCELLABLE_BOOKING_NOT_FOUND"});
+    enqueueBookingNotifications(pool,q.rows[0].id,"cancelled").catch(error=>console.error("NELA customer cancellation notification enqueue failed:",error.message));
     return res.json({booking:q.rows[0]});
   });
   app.get("/api/customer/me",requireDatabase,customerAuth,(req,res)=>res.json({customer:req.customer}));
