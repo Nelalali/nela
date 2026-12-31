@@ -182,7 +182,7 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
       const business = await client.query(
         `INSERT INTO nela_businesses
           (public_code,owner_id,display_name,category,tax_id,address,area,city,postal_code,phone,email,website,description,services,opening_hours,employee_count,status)
-         VALUES (LPAD(nextval('nela_business_code_seq')::text,4,'0'),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15,'pending_review')
+         VALUES (LPAD(nextval('nela_business_code_seq')::text,4,'0'),$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15,'active')
          RETURNING id,public_code,display_name,category,status`,
         [owner.rows[0].id,displayName,category,taxId,cleanString(body.address,240)||null,cleanString(body.area,120)||null,
           cleanString(body.city,120)||null,cleanString(body.postalCode,20)||null,cleanString(body.phone,40)||null,
@@ -210,7 +210,7 @@ export function mountBusinessAuthRoutes(app, { pool, requireDatabase, cleanStrin
         business: { ...business.rows[0], code: business.rows[0].public_code },
         token,
         subscription: { plan: "starter", status: "trialing", trialDays: plan.rows[0]?.trial_days ?? 14 },
-        message: "Η αίτηση καταχωρίστηκε και περιμένει έγκριση."
+        message: "Η επιχείρησή σου ενεργοποιήθηκε επιτυχώς στο NELA."
       });
     } catch (error) {
       await client.query("ROLLBACK").catch(() => {});
