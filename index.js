@@ -6,6 +6,7 @@ import { rateLimit } from "express-rate-limit";
 import { initializeBusinessAuthSchema, mountBusinessAuthRoutes } from "./businessAuth.js";
 import { initializePlatformSchema, mountPlatformRoutes } from "./platformRoutes.js";
 import { initializePlatformAdminSchema, mountPlatformAdminRoutes } from "./platformAdminRoutes.js";
+import { initializeNotificationSchema, enqueueBookingNotifications, startNotificationWorker } from "./notifications.js";
 
 const app = express();
 // Render runs the service behind one trusted reverse proxy.
@@ -469,6 +470,8 @@ async function initializeDatabase() {
   await initializeBusinessAuthSchema(pool);
   await initializePlatformSchema(pool);
   await initializePlatformAdminSchema(pool);
+  await initializeNotificationSchema(pool);
+  startNotificationWorker(pool);
   databaseReady = true;
   console.log("NELA PostgreSQL schema initialized.");
 }
@@ -828,6 +831,7 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
       [businessId]
     );
     await client.query("COMMIT");
+    enqueueBookingNotifications(pool, result.rows[0].id, "created").catch(error => console.error("NELA booking notification enqueue failed:", error.message));
     return res.status(201).json({
       booking: result.rows[0],
       message: "Το ραντεβού επιβεβαιώθηκε και καταχωρίστηκε επιτυχώς."
