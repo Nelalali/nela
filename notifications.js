@@ -61,7 +61,7 @@ export async function initializeNotificationSchema(pool) {
       subject TEXT,
       message TEXT NOT NULL,
       scheduled_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-      status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','waiting_config','failed')),
+      status VARCHAR(20) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','waiting_config','failed','cancelled')),
       attempts INTEGER NOT NULL DEFAULT 0,
       last_error TEXT,
       sent_at TIMESTAMPTZ,
@@ -81,7 +81,11 @@ export async function enqueueBookingNotifications(pool, bookingId, eventType) {
     WHERE b.id=$1
   `, [bookingId]);
   if (!result.rowCount) return;
-  const booking = result.rows[0], content = messageFor(eventType, booking, booking.business_name);
+  const booking = result.rows[0];
+  if (eventType === "cancelled") {
+    await pool.query("UPDATE nela_notification_outbox SET status='cancelled',last_error='BOOKING_CANCELLED' WHERE booking_id=$1 AND event_type='reminder' AND status IN ('pending','waiting_config','sending')",[booking.id]);
+  }
+  const content = messageFor(eventType, booking, booking.business_name);
   const recipients = [
     { role: "customer", email: booking.customer_email, phone: booking.customer_phone },
     { role: "business", email: booking.business_email, phone: booking.business_phone }
@@ -135,6 +139,13 @@ export function startNotificationWorker(pool) {
       `);
       for (const item of claimed.rows) {
         try {
+          if (item.event_type === "reminder") {
+            const current = await pool.query("SELECT status FROM nela_bookings WHERE id=$1",[item.booking_id]);
+            if (!current.rowCount || current.rows[0].status !== "confirmed") {
+              await pool.query("UPDATE nela_notification_outbox SET status='cancelled',last_error='BOOKING_NOT_CONFIRMED' WHERE id=$1",[item.id]);
+              continue;
+            }
+          }
           if (item.channel === "email") await sendEmail(item.recipient,item.subject,item.message);
           else await sendSms(item.recipient,item.message);
           await pool.query("UPDATE nela_notification_outbox SET status='sent',sent_at=NOW(),last_error=NULL WHERE id=$1",[item.id]);
