@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { promisify } from "node:util";
+import { enqueueBookingNotifications } from "./notifications.js";
 
 const scryptAsync = promisify(crypto.scrypt);
 
