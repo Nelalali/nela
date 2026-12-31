@@ -76,6 +76,15 @@ export async function initializeBusinessAuthSchema(pool) {
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       UNIQUE (business_id, full_name)
     );
+    -- Older installations may already have this table without the unique constraint.
+    -- Remove exact duplicate names before adding the index required by ON CONFLICT.
+    DELETE FROM nela_business_staff a
+    USING nela_business_staff b
+    WHERE a.business_id = b.business_id
+      AND a.full_name = b.full_name
+      AND a.id > b.id;
+    CREATE UNIQUE INDEX IF NOT EXISTS nela_business_staff_business_full_name_uidx
+      ON nela_business_staff (business_id, full_name);
     ALTER TABLE nela_businesses ADD COLUMN IF NOT EXISTS owner_id BIGINT
       REFERENCES nela_business_owners(id) ON DELETE SET NULL;
     CREATE INDEX IF NOT EXISTS nela_businesses_owner_id_idx ON nela_businesses(owner_id);
