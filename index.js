@@ -692,7 +692,8 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
       (!customerEmail && !customerPhone) ||
       (customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(customerEmail)) ||
       !isValidDateTime(startsAt) || !isValidDateTime(endsAt) ||
-      Date.parse(endsAt) <= Date.parse(startsAt)) {
+      Date.parse(endsAt) <= Date.parse(startsAt) ||
+      new Date(startsAt).getMinutes() % 30 !== 0 || new Date(startsAt).getSeconds() !== 0) {
     return res.status(400).json({
       error: "INVALID_BOOKING_DETAILS",
       message: "Χρειάζονται επιχείρηση, όνομα, υπηρεσία, email ή τηλέφωνο και έγκυρη ώρα έναρξης/λήξης."
@@ -816,7 +817,7 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
       `INSERT INTO nela_bookings
         (business_id, customer_id, customer_name, customer_email, customer_phone,
          service_name, employee_name, starts_at, ends_at, status, notes)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'pending',$10)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'confirmed',$10)
        RETURNING id, business_id, customer_name, service_name, employee_name,
                  starts_at, ends_at, status, created_at`,
       [businessId, customerId, customerName, customerEmail || null, customerPhone || null,
@@ -829,7 +830,7 @@ app.post("/api/bookings", requireDatabase, async (req, res) => {
     await client.query("COMMIT");
     return res.status(201).json({
       booking: result.rows[0],
-      message: "Το αίτημα κράτησης καταχωρίστηκε. Περιμένει επιβεβαίωση από την επιχείρηση."
+      message: "Το ραντεβού επιβεβαιώθηκε και καταχωρίστηκε επιτυχώς."
     });
   } catch (error) {
     await client.query("ROLLBACK").catch(() => {});
