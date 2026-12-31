@@ -68,7 +68,7 @@ function normalizeSearchTerm(value) {
   for (const [pattern, replacement] of digraphs) text = text.replace(pattern, replacement);
   const letters = { a:"α", b:"β", c:"κ", d:"δ", e:"ε", f:"φ", g:"γ", h:"η", i:"ι", j:"τζ", k:"κ", l:"λ", m:"μ", n:"ν", o:"ο", p:"π", q:"κ", r:"ρ", s:"σ", t:"τ", u:"υ", v:"β", w:"ω", x:"χ", z:"ζ" };
   text = text.replace(/[a-z]/g, (letter) => letters[letter] || letter);
-  return text.normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/ς/g, "σ");
+  return text.normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/ς/g, "σ");
 }
 
 function asText(value) {
