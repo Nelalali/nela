@@ -526,7 +526,24 @@ app.get("/api/businesses/search", requireDatabase, async (req, res) => {
               website, description, services, opening_hours
        FROM nela_businesses
        WHERE status = 'active'
-         AND ($1 = '' OR display_name ILIKE '%' || $1 || '%' OR public_code = $1)
+         AND (
+           $1 = ''
+           OR display_name ILIKE '%' || $1 || '%'
+           OR public_code = $1
+           OR EXISTS (
+             SELECT 1
+             FROM jsonb_array_elements(
+               CASE WHEN jsonb_typeof(services) = 'array' THEN services ELSE '[]'::jsonb END
+             ) AS service_item(value)
+             WHERE COALESCE((service_item.value->>'active')::boolean, TRUE) = TRUE
+               AND (
+                 CASE
+                   WHEN jsonb_typeof(service_item.value) = 'object' THEN COALESCE(service_item.value->>'name', '')
+                   ELSE trim(both '"' from service_item.value::text)
+                 END
+               ) ILIKE '%' || $1 || '%'
+           )
+         )
          AND ($2 = '' OR category ILIKE $2)
          AND ($3 = '' OR city ILIKE '%' || $3 || '%')
          AND ($4 = '' OR area ILIKE '%' || $4 || '%')
